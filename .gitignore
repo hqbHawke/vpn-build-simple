@@ -1,0 +1,31 @@
+# 代理节点配置、密钥与订阅导出文件（含敏感凭据，禁止提交）
+clash.yaml
+clash-*.yaml
+sub.txt
+home-sub.txt
+config.json
+relay.json
+metadata.json
+ext_state.json
+*.pem
+*.key
+*.orig.bak
+.env
+.env.*
+
+# Python 运行与缓存产物
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# 系统、编辑器与临时文件
+*.log
+*.tmp
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
