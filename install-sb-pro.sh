@@ -33,6 +33,15 @@ AUTO_MODE=false
 NO_MENU=false
 HOME_URI=""
 HOME_NAME="家宽出口"
+WITH_DIRECT=false
+DIRECT_NAME="原生直连"
+NO_BOOST=false
+QUOTA_GB=""
+QUOTA_MODE="both"
+QUOTA_UNIT="gib"
+QUOTA_RESET_DAY=""
+QUOTA_EXPIRE=""
+QUOTA_ENFORCE=false
 WARP_MODE="google"
 START_PORT="10112"
 HTTP_PORT=""
@@ -46,9 +55,18 @@ usage() {
   --auto                     全新 VPS 一键全自动部署 (安装 sing-box + 4协议 + WARP + Clash 下载链接)
   --home <socks5://...>      可选: 追加家宽 SOCKS5 出口并自动生成 4 个对应协议节点及策略组
   --home-name <名称>         家宽分组名称 (默认: 家宽出口)
+  --with-direct              在 --auto 模式下额外生成独立 4 协议"原生直连"分组
+  --direct-name <名称>       原生直连分组名称 (默认: 原生直连)
   --warp <google|all|off>    主节点 WARP 分流模式 (默认: google)
   --start-port <端口>        主节点 4 协议起始端口 (默认: 10112)
   --http-port <端口>         无 port-80 Nginx/Apache 时内置 HTTP 服务端口 (默认: 18080)
+  --no-boost                 跳过自动网络加速优化 (默认 --auto 自动开启 BBR/FQ/UDP/协议优化)
+  --quota-gb <数值>          可选: 启用订阅流量统计与额度 (默认关闭；如 500)
+  --quota-mode <口径>        额度统计口径: both|tx|rx|max (默认: both)
+  --quota-unit <单位>        额度单位口径: gib|gb (默认: gib，Clash Verge 显示为 GB)
+  --quota-reset-day <1-28>   可选: 每月自动重置日 (默认 0，不自动清零)
+  --quota-expire <日期>      可选: 到期时间 (YYYY-MM-DD 或 Unix 时间戳)
+  --quota-enforce            可选: 超额后自动停用 sing-box (默认仅统计显示，不停服)
   --no-menu                  仅安装/更新脚本，不进入交互式 sb 菜单
   -h, --help                 显示本帮助信息
 
@@ -87,6 +105,54 @@ while [[ $# -gt 0 ]]; do
             [[ $# -ge 2 ]] || { error "--home-name 需要参数"; exit 1; }
             HOME_NAME="$2"
             shift 2
+            ;;
+        --with-direct)
+            WITH_DIRECT=true
+            shift
+            ;;
+        --direct-name)
+            [[ $# -ge 2 ]] || { error "--direct-name 需要参数"; exit 1; }
+            DIRECT_NAME="$2"
+            shift 2
+            ;;
+        --no-boost)
+            NO_BOOST=true
+            shift
+            ;;
+        --quota-gb)
+            [[ $# -ge 2 ]] || { error "--quota-gb 需要数值参数"; exit 1; }
+            QUOTA_GB="$2"
+            shift 2
+            ;;
+        --quota-mode)
+            [[ $# -ge 2 ]] || { error "--quota-mode 需要 both|tx|rx|max"; exit 1; }
+            case "$2" in
+                both|tx|rx|max) QUOTA_MODE="$2" ;;
+                *) error "无效的 --quota-mode 值: $2 (仅支持 both|tx|rx|max)"; exit 1 ;;
+            esac
+            shift 2
+            ;;
+        --quota-unit)
+            [[ $# -ge 2 ]] || { error "--quota-unit 需要 gib|gb"; exit 1; }
+            case "$2" in
+                gib|gb) QUOTA_UNIT="$2" ;;
+                *) error "无效的 --quota-unit 值: $2 (仅支持 gib|gb)"; exit 1 ;;
+            esac
+            shift 2
+            ;;
+        --quota-reset-day)
+            [[ $# -ge 2 ]] || { error "--quota-reset-day 需要 0-28"; exit 1; }
+            QUOTA_RESET_DAY="$2"
+            shift 2
+            ;;
+        --quota-expire)
+            [[ $# -ge 2 ]] || { error "--quota-expire 需要日期参数"; exit 1; }
+            QUOTA_EXPIRE="$2"
+            shift 2
+            ;;
+        --quota-enforce)
+            QUOTA_ENFORCE=true
+            shift
             ;;
         --warp)
             [[ $# -ge 2 ]] || { error "--warp 需要 google|all|off"; exit 1; }
@@ -264,7 +330,7 @@ install_singbox_binary_if_missing() {
                 ;;
         esac
         is_musl=0
-        if ldd --version 2>&1 | grep -qi musl; then
+        if (ldd --version 2>&1 || true) | grep -qi musl; then
             is_musl=1
         fi
 
@@ -350,8 +416,26 @@ main() {
         if [[ -n "$HOME_URI" ]]; then
             qs_args+=(--home "$HOME_URI" --home-name "$HOME_NAME")
         fi
+        if [[ "$WITH_DIRECT" == true ]]; then
+            qs_args+=(--with-direct --direct-name "$DIRECT_NAME")
+        fi
+        if [[ "$NO_BOOST" == true ]]; then
+            qs_args+=(--no-boost)
+        fi
         if [[ -n "$HTTP_PORT" ]]; then
             qs_args+=(--http-port "$HTTP_PORT")
+        fi
+        if [[ -n "$QUOTA_GB" ]]; then
+            qs_args+=(--quota-gb "$QUOTA_GB" --quota-mode "$QUOTA_MODE" --quota-unit "$QUOTA_UNIT")
+            if [[ -n "$QUOTA_RESET_DAY" ]]; then
+                qs_args+=(--quota-reset-day "$QUOTA_RESET_DAY")
+            fi
+            if [[ -n "$QUOTA_EXPIRE" ]]; then
+                qs_args+=(--quota-expire "$QUOTA_EXPIRE")
+            fi
+            if [[ "$QUOTA_ENFORCE" == true ]]; then
+                qs_args+=(--quota-enforce)
+            fi
         fi
         "$SB_BIN" ext "${qs_args[@]}"
         success "全自动部署完成！随时运行 'sb' 可进入增强版交互菜单。"

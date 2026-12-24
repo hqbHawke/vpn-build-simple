@@ -8819,13 +8819,15 @@ _main_menu() {
         echo -e "    ${GREEN}[21]${NC} 追加家宽出口 (SOCKS5)"
         echo -e "    ${GREEN}[22]${NC} 查看/删除已追加家宽出口"
         echo -e "    ${GREEN}[23]${NC} 导出 Clash 配置与订阅下载链接"
+        echo -e "    ${GREEN}[24]${NC} 一键开启内核与协议网络加速 (BBR/FQ/QUIC优化)"
+        echo -e "    ${GREEN}[25]${NC} 流量统计与订阅额度 (默认关闭)"
         echo ""
         
         echo -e "  ─────────────────────────────────────────────────"
         echo -e "    ${YELLOW}[0]${NC} 退出脚本"
         echo ""
         
-        read -p "  请输入选项 [0-19]: " choice
+        read -p "  请输入选项 [0-25]: " choice
  
         case $choice in
             1) _require_singbox && _show_add_node_menu ;;
@@ -8851,6 +8853,8 @@ _main_menu() {
             21) _require_singbox && python3 /usr/local/etc/sing-box/sb_ext.py home-add ;;
             22) _require_singbox && python3 /usr/local/etc/sing-box/sb_ext.py home-manage ;;
             23) _require_singbox && python3 /usr/local/etc/sing-box/sb_ext.py export-clash ;;
+            24) _require_singbox && python3 /usr/local/etc/sing-box/sb_ext.py net-boost ;;
+            25) _require_singbox && python3 /usr/local/etc/sing-box/sb_ext.py quota menu ;;
             0) exit 0 ;;
             *) _error "无效输入，请重试。" ;;
         esac

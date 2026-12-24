@@ -11,11 +11,14 @@
 - **节点级免费 WARP 分流与稳定接入点优选**：
   - 支持按节点独立开启/关闭 WireGuard 免费 WARP 出口，支持 `google`（仅 Google / Gemini / Antigravity / AI 域名走 WARP）与 `all`（全流量走 WARP）模式。
   - 自动执行连续两次独立握手校验（优先 `188.114.*` 等稳定接入点），避免单一 Anycast IP 握手超时卡死。
-- **多家宽 SOCKS5 追加、测速与删除清理**：
-  - 追加家宽时自动实测 TCP 延迟、`ipinfo.io` 出口归属、Google 地区及 UDP 中继；支持新建独立 4 协议入站或绑定现有主节点；删除时同步清理入站、出站、路由、自签证书、防火墙端口与订阅内容。
-- **Clash YAML 与 Base64 订阅自动托管**：
-  - 每次变更自动刷新 `clash.yaml`、`sub.txt` 与 `home-sub.txt`。
+- **多家宽 SOCKS5 / SS-2022 中转追加、测速与删除清理**：
+  - 追加家宽或链式中转出口时自动实测 TCP 延迟、`ipinfo.io` 出口归属、Google 地区及 UDP 中继；支持 `socks5://` 与 `ss://`、新建独立 4 协议入站或绑定现有主节点；删除时同步清理入站、出站、路由、自签证书、防火墙端口与订阅内容。
+- **标准化 Clash YAML 规则、完整 DNS/TUN 配置与 Base64 订阅自动托管**：
+  - 每次变更自动刷新 `clash.yaml`、`sub.txt` 与 `home-sub.txt`，默认输出包含 `profile`、`unified-delay`、`tcp-concurrent`、`ntp`、`dns`、`tun` 的完整配置头及 617 条国内外/AI/流媒体/Apple/DNS 分流规则（并自动置顶服务器防回环直连规则，支持可选 `clash_relay` 链式前置组）。
   - 自动检测端口 80 是否已有 Nginx / Apache（`/www/server/nginx/html` 或 `/var/www/html`）；无现有 Web 服务时自动启用内置白名单 HTTP 服务 `sb-sub-http.service`（默认端口 `18080`，仅放行已授权 `<32位token>/(clash.yaml|sub.txt|home-sub.txt)`，其它路径一律 `404`）。
+- **内核/网卡/协议网络加速与可选订阅流量额度（默认关闭）**：
+  - `--auto` 默认开启 `BBR + FQ`（多队列 `mq` 自动保留）、socket 大缓冲区、`TFO`、`rx-udp-gro-forwarding` 等优化（可用 `--no-boost` 跳过）。
+  - 支持按需开启基于 `/proc/net/dev` 的跨重启流量统计与 `Subscription-Userinfo` 响应头（默认关闭，仅内置 HTTP 托管时自动下发）。
 - **双防火墙自动同步**：同时兼容 **UFW** 与 **firewalld**，自动放行和清理节点端口与订阅端口。
 
 ---
@@ -78,11 +81,20 @@ curl -fsSL https://raw.githubusercontent.com/hqbHawke/vpn-build-simple/main/inst
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--auto` | 关闭 | 开启全新 VPS 无人值守部署流程 |
-| `--home <socks5://...>` | 无 | 可选：传入 `socks5://user:pass@ip:port`，生成家宽独立 4 协议入站组 |
+| `--home <socks5://...>` | 无 | 可选：传入 `socks5://` 或 `ss://` 出口地址，生成家宽/中转独立 4 协议入站组 |
 | `--home-name <名称>` | `家宽出口` | 家宽策略组与节点前缀名称 |
+| `--with-direct` | 关闭 | 在 `--auto` 模式下额外生成独立 4 协议"原生直连"分组 |
+| `--direct-name <名称>` | `原生直连` | 原生直连分组名称 |
 | `--warp <google\|all\|off>` | `google` | 主节点 WARP 出口模式：`google` 仅代理 Google/AI，`all` 全流量走 WARP，`off` 不启用 |
 | `--start-port <端口>` | `10112` | `--auto` 自动生成主节点 4 协议时的起始端口（家宽组从后续空闲端口顺延） |
 | `--http-port <端口>` | 自动探测（内置兜底 `18080`） | 显式指定内置订阅 HTTP 服务端口；省略且端口 80 已运行 Nginx/Apache 时自动复用 80 端口 |
+| `--no-boost` | 关闭 | 跳过 `--auto` 模式下的自动网络加速优化 |
+| `--quota-gb <数值>` | 关闭 | 可选：启用订阅流量统计与额度（如 `500`） |
+| `--quota-mode <口径>` | `both` | 额度统计口径：`both` \| `tx` \| `rx` \| `max` |
+| `--quota-unit <单位>` | `gib` | 额度单位口径：`gib` \| `gb` |
+| `--quota-reset-day <1-28>` | `0` | 可选：每月自动重置日（`0` 不自动清零） |
+| `--quota-expire <日期>` | 无 | 可选：到期时间（`YYYY-MM-DD` 或 Unix 时间戳） |
+| `--quota-enforce` | 关闭 | 可选：超额后自动停用 `sing-box`（默认仅统计显示，不停服） |
 | `--no-menu` | 关闭 | 仅安装或更新脚本，完成后不进入交互菜单 |
 | `-h`, `--help` | - | 打印用法与示例 |
 
@@ -98,6 +110,8 @@ curl -fsSL https://raw.githubusercontent.com/hqbHawke/vpn-build-simple/main/inst
 - **`[21] 追加家宽出口 (SOCKS5)`**：一键解析 `socks5://` 并测速后追加家宽出口，支持新建独立 4 协议组或绑定已有主节点。
 - **`[22] 查看/删除已追加家宽出口`**：查看、测速、追加协议/绑定，或一键删除（同步清理入站、路由、证书、防火墙与订阅）。
 - **`[23] 导出 Clash 配置与订阅下载链接`**：显示 `clash.yaml`、`sub.txt`、`home-sub.txt` 下载链接并支持重置订阅 Token。
+- **`[24] 一键开启内核与协议网络加速 (BBR/FQ/QUIC优化)`**：自动应用 `BBR + FQ`（多队列网卡保留 `mq`）、缓冲区、`TFO`、`UDP GRO` 与 Hysteria2 带宽上限。
+- **`[25] 流量统计与订阅额度 (默认关闭)`**：开启/关闭/调整 `Subscription-Userinfo` 流量额度与统计口径。
 - **`[3] 查看节点链接`（已增强）**：末尾附加家宽节点链接、WARP 分流状态与 Clash 下载地址。
 
 常用快捷命令：
@@ -106,6 +120,8 @@ curl -fsSL https://raw.githubusercontent.com/hqbHawke/vpn-build-simple/main/inst
 sb ext status              # 查看所有节点出口状态与订阅下载链接
 sb ext export              # 重新生成并打印 Clash / Base64 订阅下载链接
 sb ext warp-fix            # 自动重新探测并切换到稳定的 WARP WireGuard 接入点
+sb ext net-boost           # 应用并持久化内核、网卡与协议层网络加速
+sb ext quota status        # 查看当前流量统计与额度状态（默认关闭）
 sb ext quick-setup --help  # 查看自动化建站/追加参数
 ```
 
@@ -126,7 +142,7 @@ sb ext quick-setup --help  # 查看自动化建站/追加参数
 | 文件 | 说明 |
 | --- | --- |
 | `install-sb-pro.sh` | 跨系统部署入口脚本（优先读取同目录本地文件，缺省时从 `REPO_RAW_BASE` 拉取） |
-| `singbox.sh` | 主控制脚本（已内置 `[20]`–`[23]` 菜单、`view-extra` 与 `sb ext`，更新源已指向本仓库） |
+| `singbox.sh` | 主控制脚本（已内置 `[20]`–`[25]` 菜单、`view-extra` 与 `sb ext`，更新源已指向本仓库） |
 | `sb_ext.py` | 扩展核心脚本（WARP 分流优选、家宽管理、Clash 导出与内置安全 HTTP 服务） |
 | `advanced_relay.sh` / `parser.sh` / `xray_manager.sh` | 从上游收编并自托管的配套功能脚本 |
 | `.gitignore` | 忽略生成出的 `clash.yaml`、`config.json`、`ext_state.json`、`*.pem`/`*.key` 等敏感文件 |

@@ -5,17 +5,21 @@
 import argparse
 import base64
 import copy
+import datetime
 import fcntl
+import ipaddress
 import json
 import os
 import re
 import secrets
 import shutil
+import signal
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -28,6 +32,8 @@ RELAY_FILE = os.path.join(SINGBOX_DIR, "relay.json")
 METADATA_FILE = os.path.join(SINGBOX_DIR, "metadata.json")
 CLASH_BASE_FILE = os.path.join(SINGBOX_DIR, "clash.yaml")
 STATE_FILE = os.path.join(SINGBOX_DIR, "ext_state.json")
+TRAFFIC_FILE = os.path.join(SINGBOX_DIR, "traffic_state.json")
+TRAFFIC_LOCK_FILE = os.path.join(SINGBOX_DIR, ".traffic.lock")
 LOCK_FILE = os.path.join(SINGBOX_DIR, ".singboxlite.lock")
 EXPORT_LOCAL = os.path.join(SINGBOX_DIR, "clash-export.yaml")
 BUILTIN_WEB_ROOT = "/usr/local/etc/sing-box/sub-web"
@@ -217,6 +223,9 @@ def get_all_configured_ports(state):
         for ib in hp.get("dedicated_inbounds", []):
             if "listen_port" in ib:
                 used.add(int(ib["listen_port"]))
+    for ib in state.get("direct_group", {}).get("dedicated_inbounds", []):
+        if "listen_port" in ib:
+            used.add(int(ib["listen_port"]))
     return used
 
 
@@ -230,6 +239,9 @@ def get_singbox_configured_ports(state):
         for ib in hp.get("dedicated_inbounds", []):
             if "listen_port" in ib:
                 ports.add(int(ib["listen_port"]))
+    for ib in state.get("direct_group", {}).get("dedicated_inbounds", []):
+        if "listen_port" in ib:
+            ports.add(int(ib["listen_port"]))
     return ports
 
 
@@ -379,7 +391,7 @@ def probe_warp_endpoint(endpoint):
     ep_tag = ep.get("tag") or "warp-ep"
     cfg = {
         "log": {"level": "error"},
-        "dns": {"servers": [{"type": "udp", "tag": "dns-local", "server": "8.8.8.8"}]},
+        "dns": {"servers": [{"type": "udp", "tag": "dns-local", "server": "1.1.1.1"}]},
         "inbounds": [{"type": "socks", "tag": "t-in", "listen": "127.0.0.1", "listen_port": local_port}],
         "outbounds": [{"type": "direct", "tag": "direct"}],
         "endpoints": [ep],
@@ -700,8 +712,9 @@ def bootstrap_state(preferred_http_port=None):
     home_idx = 1
     for rule in relay_rules:
         ob_tag = rule.get("outbound")
-        if ob_tag in outbounds_by_tag and outbounds_by_tag[ob_tag].get("type") == "socks":
+        if ob_tag in outbounds_by_tag and outbounds_by_tag[ob_tag].get("type") in ("socks", "shadowsocks"):
             ob = outbounds_by_tag[ob_tag]
+            ob_type = ob.get("type", "socks")
             hid = f"home-{home_idx}"
             home_idx += 1
             ded_inbounds = []
@@ -732,9 +745,11 @@ def bootstrap_state(preferred_http_port=None):
                 "tag": ob_tag,
                 "name": "家宽出口" if ob_tag == "home-socks" else f"家宽出口-{home_idx - 1}",
                 "group_name": "家宽出口" if ob_tag == "home-socks" else f"家宽出口-{home_idx - 1}",
+                "outbound_type": ob_type,
                 "server": ob.get("server", ""),
                 "port": int(ob.get("server_port", 0)),
-                "username": ob.get("username", ""),
+                "method": ob.get("method", "") if ob_type == "shadowsocks" else "",
+                "username": ob.get("username", "") if ob_type == "socks" else "",
                 "password": ob.get("password", ""),
                 "attached_inbounds": attached,
                 "dedicated_inbounds": ded_inbounds,
@@ -796,17 +811,28 @@ def build_relay_config(state):
         all_hp_tags = ded_tags + att_tags
         home_bound_tags.update(all_hp_tags)
 
-        ob = {
-            "type": "socks",
-            "tag": hp["tag"],
-            "server": hp["server"],
-            "server_port": int(hp["port"]),
-            "version": "5",
-        }
-        if hp.get("username"):
-            ob["username"] = hp["username"]
-        if hp.get("password"):
-            ob["password"] = hp["password"]
+        ob_type = hp.get("outbound_type") or ("shadowsocks" if hp.get("method") else "socks")
+        if ob_type == "shadowsocks":
+            ob = {
+                "type": "shadowsocks",
+                "tag": hp["tag"],
+                "server": hp["server"],
+                "server_port": int(hp["port"]),
+                "method": hp.get("method", ""),
+                "password": hp.get("password", ""),
+            }
+        else:
+            ob = {
+                "type": "socks",
+                "tag": hp["tag"],
+                "server": hp["server"],
+                "server_port": int(hp["port"]),
+                "version": "5",
+            }
+            if hp.get("username"):
+                ob["username"] = hp["username"]
+            if hp.get("password"):
+                ob["password"] = hp["password"]
         outbounds.append(ob)
 
         if all_hp_tags:
@@ -816,11 +842,25 @@ def build_relay_config(state):
                 "outbound": hp["tag"],
             })
 
+    direct_grp = state.get("direct_group") or {}
+    direct_tags = []
+    for ib in direct_grp.get("dedicated_inbounds", []):
+        inbounds.append(strip_inbound_meta(ib))
+        if ib.get("tag"):
+            direct_tags.append(ib["tag"])
+    direct_tag_set = set(direct_tags)
+    if direct_tags:
+        rules.append({
+            "inbound": direct_tags,
+            "action": "route",
+            "outbound": "direct",
+        })
+
     all_existing_tags = main_tags | {ib.get("tag") for ib in inbounds if ib.get("tag")}
     warp_all_tags = []
     warp_google_tags = []
     for tag, mode in state.get("warp_rules", {}).items():
-        if tag in all_existing_tags and tag not in home_bound_tags:
+        if tag in all_existing_tags and tag not in home_bound_tags and tag not in direct_tag_set:
             if mode == "all":
                 warp_all_tags.append(tag)
             elif mode == "google":
@@ -959,7 +999,7 @@ def inbound_to_proxy_and_link(ib, server_ip, name, extra_meta=None):
             "skip-cert-verify": True,
             "alpn": tls.get("alpn", ["h3"]),
             "up": int(extra_meta.get("up", 100)),
-            "down": int(extra_meta.get("down", 100)),
+            "down": int(extra_meta.get("down", 300)),
         }
         obfs = ib.get("obfs", {})
         obfs_param = ""
@@ -981,6 +1021,7 @@ def inbound_to_proxy_and_link(ib, server_ip, name, extra_meta=None):
             "port": port,
             "cipher": method,
             "password": pw,
+            "udp": True,
         }
         if ib.get("multiplex", {}).get("enabled"):
             proxy["smux"] = {"enabled": True, "padding": bool(ib["multiplex"].get("padding", True))}
@@ -1098,10 +1139,12 @@ def format_clash_proxy_yaml(p):
             lines.append(f"    obfs: {p['obfs']}")
             lines.append(f"    obfs-password: {yaml_sq(p['obfs-password'])}")
         lines.append(f"    up: {int(p.get('up', 100))}")
-        lines.append(f"    down: {int(p.get('down', 100))}")
+        lines.append(f"    down: {int(p.get('down', 300))}")
     elif ptype == "ss":
         lines.append(f"    cipher: {yaml_sq(p['cipher'])}")
         lines.append(f"    password: {yaml_sq(p['password'])}")
+        if p.get("udp"):
+            lines.append("    udp: true")
         if "smux" in p:
             lines.append("    smux:")
             lines.append("      enabled: true")
@@ -1129,7 +1172,724 @@ def format_clash_proxy_yaml(p):
         for a in p.get("alpn", ["h3"]):
             lines.append(f"      - {a}")
         lines.append(f"    congestion-controller: {p.get('congestion-controller', 'bbr')}")
+    if p.get("dialer-proxy"):
+        lines.append(f"    dialer-proxy: {yaml_sq(p['dialer-proxy'])}")
     return "\n".join(lines)
+
+
+DEFAULT_CLASH_HEADER = "\n".join([
+    "port: 7890",
+    "socks-port: 7891",
+    "mixed-port: 7892",
+    "allow-lan: false",
+    "bind-address: '*'",
+    "mode: rule",
+    "log-level: info",
+    "ipv6: true",
+    "find-process-mode: strict",
+    "external-controller: '127.0.0.1:9090'",
+    "profile:",
+    "  store-selected: true",
+    "  store-fake-ip: true",
+    "unified-delay: true",
+    "tcp-concurrent: true",
+    "ntp:",
+    "  enable: true",
+    "  write-to-system: false",
+    "  server: ntp.aliyun.com",
+    "  port: 123",
+    "  interval: 30",
+    "dns:",
+    "  enable: true",
+    "  respect-rules: true",
+    "  use-system-hosts: true",
+    "  prefer-h3: false",
+    "  listen: '0.0.0.0:1053'",
+    "  ipv6: true",
+    "  enhanced-mode: fake-ip",
+    "  fake-ip-range: 198.18.0.1/16",
+    "  use-hosts: true",
+    "  fake-ip-filter:",
+    "    - +.lan",
+    "    - +.local",
+    "    - localhost.ptlogin2.qq.com",
+    "    - +.msftconnecttest.com",
+    "    - +.msftncsi.com",
+    "  nameserver:",
+    "    - 1.1.1.1",
+    "    - 8.8.8.8",
+    "    - 'https://1.1.1.1/dns-query'",
+    "    - 'https://dns.quad9.net/dns-query'",
+    "  default-nameserver:",
+    "    - 1.1.1.1",
+    "    - 8.8.8.8",
+    "  proxy-server-nameserver:",
+    "    - 223.5.5.5",
+    "    - 119.29.29.29",
+    "  fallback:",
+    "    - 'https://1.0.0.1/dns-query'",
+    "    - 'https://9.9.9.10/dns-query'",
+    "  fallback-filter:",
+    "    geoip: true",
+    "    geoip-code: CN",
+    "    ipcidr:",
+    "      - 240.0.0.0/4",
+    "tun:",
+    "  enable: true",
+    "  stack: system",
+    "  auto-route: true",
+    "  auto-detect-interface: true",
+    "  strict-route: false",
+    "  dns-hijack:",
+    "    - 'any:53'",
+    "  device: SakuraiTunnel",
+    "  endpoint-independent-nat: true",
+])
+
+DEFAULT_CLASH_RULE_TEMPLATES = [
+    "DOMAIN,doh.pub,DIRECT",
+    "DOMAIN,dns.alidns.com,DIRECT",
+    "IP-CIDR,223.5.5.5/32,DIRECT,no-resolve",
+    "IP-CIDR,119.29.29.29/32,DIRECT,no-resolve",
+    "IP-CIDR,114.114.114.114/32,DIRECT,no-resolve",
+    "DOMAIN,cloudflare-dns.com,{PROXY}",
+    "DOMAIN,dns.google,{PROXY}",
+    "IP-CIDR,1.1.1.1/32,{PROXY},no-resolve",
+    "IP-CIDR,8.8.8.8/32,{PROXY},no-resolve",
+    "DOMAIN-SUFFIX,services.googleapis.cn,{PROXY}",
+    "DOMAIN-SUFFIX,xn--ngstr-lra8j.com,{PROXY}",
+    "DOMAIN,safebrowsing.urlsec.qq.com,DIRECT",
+    "DOMAIN,safebrowsing.googleapis.com,DIRECT",
+    "DOMAIN,developer.apple.com,{PROXY}",
+    "DOMAIN-SUFFIX,digicert.com,{PROXY}",
+    "DOMAIN,ocsp.apple.com,{PROXY}",
+    "DOMAIN,ocsp.comodoca.com,{PROXY}",
+    "DOMAIN,ocsp.usertrust.com,{PROXY}",
+    "DOMAIN,ocsp.sectigo.com,{PROXY}",
+    "DOMAIN,ocsp.verisign.net,{PROXY}",
+    "DOMAIN-SUFFIX,apple-dns.net,{PROXY}",
+    "DOMAIN,testflight.apple.com,{PROXY}",
+    "DOMAIN,sandbox.itunes.apple.com,{PROXY}",
+    "DOMAIN,itunes.apple.com,{PROXY}",
+    "DOMAIN-SUFFIX,apps.apple.com,{PROXY}",
+    "DOMAIN-SUFFIX,blobstore.apple.com,{PROXY}",
+    "DOMAIN,cvws.icloud-content.com,{PROXY}",
+    "DOMAIN-SUFFIX,mzstatic.com,DIRECT",
+    "DOMAIN-SUFFIX,itunes.apple.com,DIRECT",
+    "DOMAIN-SUFFIX,icloud.com,DIRECT",
+    "DOMAIN-SUFFIX,icloud-content.com,DIRECT",
+    "DOMAIN-SUFFIX,me.com,DIRECT",
+    "DOMAIN-SUFFIX,aaplimg.com,DIRECT",
+    "DOMAIN-SUFFIX,cdn20.com,DIRECT",
+    "DOMAIN-SUFFIX,cdn-apple.com,DIRECT",
+    "DOMAIN-SUFFIX,akadns.net,DIRECT",
+    "DOMAIN-SUFFIX,akamaiedge.net,DIRECT",
+    "DOMAIN-SUFFIX,edgekey.net,DIRECT",
+    "DOMAIN-SUFFIX,mwcloudcdn.com,DIRECT",
+    "DOMAIN-SUFFIX,mwcname.com,DIRECT",
+    "DOMAIN-SUFFIX,apple.com,DIRECT",
+    "DOMAIN-SUFFIX,apple-cloudkit.com,DIRECT",
+    "DOMAIN-SUFFIX,apple-mapkit.com,DIRECT",
+    "DOMAIN,cn.bing.com,DIRECT",
+    "DOMAIN-SUFFIX,126.com,DIRECT",
+    "DOMAIN-SUFFIX,126.net,DIRECT",
+    "DOMAIN-SUFFIX,127.net,DIRECT",
+    "DOMAIN-SUFFIX,163.com,DIRECT",
+    "DOMAIN-SUFFIX,360buyimg.com,DIRECT",
+    "DOMAIN-SUFFIX,36kr.com,DIRECT",
+    "DOMAIN-SUFFIX,acfun.tv,DIRECT",
+    "DOMAIN-SUFFIX,air-matters.com,DIRECT",
+    "DOMAIN-SUFFIX,aixifan.com,DIRECT",
+    "DOMAIN-KEYWORD,alicdn,DIRECT",
+    "DOMAIN-KEYWORD,alipay,DIRECT",
+    "DOMAIN-KEYWORD,taobao,DIRECT",
+    "DOMAIN-SUFFIX,amap.com,DIRECT",
+    "DOMAIN-SUFFIX,autonavi.com,DIRECT",
+    "DOMAIN-SUFFIX,douyin.com,DIRECT",
+    "DOMAIN-SUFFIX,bytedance.com,DIRECT",
+    "DOMAIN-SUFFIX,toutiao.com,DIRECT",
+    "DOMAIN-SUFFIX,snssdk.com,DIRECT",
+    "DOMAIN-SUFFIX,amemv.com,DIRECT",
+    "DOMAIN-SUFFIX,ixigua.com,DIRECT",
+    "DOMAIN-KEYWORD,baidu,DIRECT",
+    "DOMAIN-SUFFIX,bdimg.com,DIRECT",
+    "DOMAIN-SUFFIX,bdstatic.com,DIRECT",
+    "DOMAIN-SUFFIX,bilibili.com,DIRECT",
+    "DOMAIN-SUFFIX,bilivideo.com,DIRECT",
+    "DOMAIN-SUFFIX,hdslb.com,DIRECT",
+    "DOMAIN-SUFFIX,biliapi.com,DIRECT",
+    "DOMAIN-SUFFIX,biliapi.net,DIRECT",
+    "DOMAIN-SUFFIX,caiyunapp.com,DIRECT",
+    "DOMAIN-SUFFIX,clouddn.com,DIRECT",
+    "DOMAIN-SUFFIX,cnbeta.com,DIRECT",
+    "DOMAIN-SUFFIX,cnbetacdn.com,DIRECT",
+    "DOMAIN-SUFFIX,cootekservice.com,DIRECT",
+    "DOMAIN-SUFFIX,csdn.net,DIRECT",
+    "DOMAIN-SUFFIX,ctrip.com,DIRECT",
+    "DOMAIN-SUFFIX,dgtle.com,DIRECT",
+    "DOMAIN-SUFFIX,dianping.com,DIRECT",
+    "DOMAIN-SUFFIX,douban.com,DIRECT",
+    "DOMAIN-SUFFIX,doubanio.com,DIRECT",
+    "DOMAIN-SUFFIX,duokan.com,DIRECT",
+    "DOMAIN-SUFFIX,easou.com,DIRECT",
+    "DOMAIN-SUFFIX,ele.me,DIRECT",
+    "DOMAIN-SUFFIX,feng.com,DIRECT",
+    "DOMAIN-SUFFIX,fir.im,DIRECT",
+    "DOMAIN-SUFFIX,frdic.com,DIRECT",
+    "DOMAIN-SUFFIX,g-cores.com,DIRECT",
+    "DOMAIN-SUFFIX,godic.net,DIRECT",
+    "DOMAIN-SUFFIX,gtimg.com,DIRECT",
+    "DOMAIN,cdn.hockeyapp.net,DIRECT",
+    "DOMAIN-SUFFIX,hongxiu.com,DIRECT",
+    "DOMAIN-SUFFIX,hxcdn.net,DIRECT",
+    "DOMAIN-SUFFIX,iciba.com,DIRECT",
+    "DOMAIN-SUFFIX,ifeng.com,DIRECT",
+    "DOMAIN-SUFFIX,ifengimg.com,DIRECT",
+    "DOMAIN-SUFFIX,ipip.net,DIRECT",
+    "DOMAIN-SUFFIX,iqiyi.com,DIRECT",
+    "DOMAIN-SUFFIX,jd.com,DIRECT",
+    "DOMAIN-SUFFIX,jianshu.com,DIRECT",
+    "DOMAIN-SUFFIX,knewone.com,DIRECT",
+    "DOMAIN-SUFFIX,le.com,DIRECT",
+    "DOMAIN-SUFFIX,lecloud.com,DIRECT",
+    "DOMAIN-SUFFIX,lemicp.com,DIRECT",
+    "DOMAIN-SUFFIX,licdn.com,DIRECT",
+    "DOMAIN-SUFFIX,luoo.net,DIRECT",
+    "DOMAIN-SUFFIX,meituan.com,DIRECT",
+    "DOMAIN-SUFFIX,meituan.net,DIRECT",
+    "DOMAIN-SUFFIX,mi.com,DIRECT",
+    "DOMAIN-SUFFIX,miaopai.com,DIRECT",
+    "DOMAIN-SUFFIX,microsoft.com,DIRECT",
+    "DOMAIN-SUFFIX,microsoftonline.com,DIRECT",
+    "DOMAIN-SUFFIX,miui.com,DIRECT",
+    "DOMAIN-SUFFIX,miwifi.com,DIRECT",
+    "DOMAIN-SUFFIX,mob.com,DIRECT",
+    "DOMAIN-SUFFIX,netease.com,DIRECT",
+    "DOMAIN-SUFFIX,office.com,DIRECT",
+    "DOMAIN-SUFFIX,office365.com,DIRECT",
+    "DOMAIN-KEYWORD,officecdn,DIRECT",
+    "DOMAIN-SUFFIX,oschina.net,DIRECT",
+    "DOMAIN-SUFFIX,ppsimg.com,DIRECT",
+    "DOMAIN-SUFFIX,pstatp.com,DIRECT",
+    "DOMAIN-SUFFIX,qcloud.com,DIRECT",
+    "DOMAIN-SUFFIX,qdaily.com,DIRECT",
+    "DOMAIN-SUFFIX,qdmm.com,DIRECT",
+    "DOMAIN-SUFFIX,qhimg.com,DIRECT",
+    "DOMAIN-SUFFIX,qhres.com,DIRECT",
+    "DOMAIN-SUFFIX,qidian.com,DIRECT",
+    "DOMAIN-SUFFIX,qihucdn.com,DIRECT",
+    "DOMAIN-SUFFIX,qiniu.com,DIRECT",
+    "DOMAIN-SUFFIX,qiniucdn.com,DIRECT",
+    "DOMAIN-SUFFIX,qiyipic.com,DIRECT",
+    "DOMAIN-SUFFIX,qq.com,DIRECT",
+    "DOMAIN-SUFFIX,qqurl.com,DIRECT",
+    "DOMAIN-SUFFIX,rarbg.to,DIRECT",
+    "DOMAIN-SUFFIX,ruguoapp.com,DIRECT",
+    "DOMAIN-SUFFIX,segmentfault.com,DIRECT",
+    "DOMAIN-SUFFIX,sinaapp.com,DIRECT",
+    "DOMAIN-SUFFIX,sinaimg.cn,DIRECT",
+    "DOMAIN-SUFFIX,smzdm.com,DIRECT",
+    "DOMAIN-SUFFIX,snapdrop.net,DIRECT",
+    "DOMAIN-SUFFIX,sogou.com,DIRECT",
+    "DOMAIN-SUFFIX,sogoucdn.com,DIRECT",
+    "DOMAIN-SUFFIX,sohu.com,DIRECT",
+    "DOMAIN-SUFFIX,soku.com,DIRECT",
+    "DOMAIN-SUFFIX,speedtest.net,DIRECT",
+    "DOMAIN-SUFFIX,sspai.com,DIRECT",
+    "DOMAIN-SUFFIX,suning.com,DIRECT",
+    "DOMAIN-SUFFIX,taobao.com,DIRECT",
+    "DOMAIN-SUFFIX,tencent.com,DIRECT",
+    "DOMAIN-SUFFIX,tenpay.com,DIRECT",
+    "DOMAIN-SUFFIX,tianyancha.com,DIRECT",
+    "DOMAIN-SUFFIX,tmall.com,DIRECT",
+    "DOMAIN-SUFFIX,tudou.com,DIRECT",
+    "DOMAIN-SUFFIX,umetrip.com,DIRECT",
+    "DOMAIN-SUFFIX,upaiyun.com,DIRECT",
+    "DOMAIN-SUFFIX,upyun.com,DIRECT",
+    "DOMAIN-SUFFIX,veryzhun.com,DIRECT",
+    "DOMAIN-SUFFIX,weather.com,DIRECT",
+    "DOMAIN-SUFFIX,weibo.com,DIRECT",
+    "DOMAIN-SUFFIX,xiami.com,DIRECT",
+    "DOMAIN-SUFFIX,xiami.net,DIRECT",
+    "DOMAIN-SUFFIX,xiaomicp.com,DIRECT",
+    "DOMAIN-SUFFIX,ximalaya.com,DIRECT",
+    "DOMAIN-SUFFIX,xmcdn.com,DIRECT",
+    "DOMAIN-SUFFIX,xunlei.com,DIRECT",
+    "DOMAIN-SUFFIX,yhd.com,DIRECT",
+    "DOMAIN-SUFFIX,yihaodianimg.com,DIRECT",
+    "DOMAIN-SUFFIX,yinxiang.com,DIRECT",
+    "DOMAIN-SUFFIX,ykimg.com,DIRECT",
+    "DOMAIN-SUFFIX,youdao.com,DIRECT",
+    "DOMAIN-SUFFIX,youku.com,DIRECT",
+    "DOMAIN-SUFFIX,zealer.com,DIRECT",
+    "DOMAIN-SUFFIX,zhihu.com,DIRECT",
+    "DOMAIN-SUFFIX,zhimg.com,DIRECT",
+    "DOMAIN-SUFFIX,zimuzu.tv,DIRECT",
+    "DOMAIN-SUFFIX,zoho.com,DIRECT",
+    "DOMAIN-SUFFIX,openai.com,{PROXY}",
+    "DOMAIN-SUFFIX,ai.com,{PROXY}",
+    "DOMAIN-SUFFIX,chatgpt.com,{PROXY}",
+    "DOMAIN-SUFFIX,oaistatic.com,{PROXY}",
+    "DOMAIN-SUFFIX,oaiusercontent.com,{PROXY}",
+    "DOMAIN-SUFFIX,claude.ai,{PROXY}",
+    "DOMAIN-SUFFIX,anthropic.com,{PROXY}",
+    "DOMAIN-SUFFIX,bard.google.com,{PROXY}",
+    "DOMAIN-SUFFIX,gemini.google.com,{PROXY}",
+    "DOMAIN-SUFFIX,perplexity.ai,{PROXY}",
+    "DOMAIN-SUFFIX,poe.com,{PROXY}",
+    "DOMAIN-SUFFIX,you.com,{PROXY}",
+    "DOMAIN-SUFFIX,character.ai,{PROXY}",
+    "DOMAIN-SUFFIX,midjourney.com,{PROXY}",
+    "DOMAIN-SUFFIX,suno.ai,{PROXY}",
+    "DOMAIN-SUFFIX,udio.com,{PROXY}",
+    "DOMAIN-SUFFIX,netflix.com,{PROXY}",
+    "DOMAIN-SUFFIX,netflix.net,{PROXY}",
+    "DOMAIN-SUFFIX,nflximg.com,{PROXY}",
+    "DOMAIN-SUFFIX,nflximg.net,{PROXY}",
+    "DOMAIN-SUFFIX,nflxvideo.net,{PROXY}",
+    "DOMAIN-SUFFIX,nflxso.net,{PROXY}",
+    "DOMAIN-SUFFIX,nflxext.com,{PROXY}",
+    "DOMAIN-SUFFIX,disney.com,{PROXY}",
+    "DOMAIN-SUFFIX,disneyplus.com,{PROXY}",
+    "DOMAIN-SUFFIX,disney-plus.net,{PROXY}",
+    "DOMAIN-SUFFIX,disneystreaming.com,{PROXY}",
+    "DOMAIN-SUFFIX,dssott.com,{PROXY}",
+    "DOMAIN-SUFFIX,youtube.com,{PROXY}",
+    "DOMAIN-SUFFIX,youtubei.googleapis.com,{PROXY}",
+    "DOMAIN-SUFFIX,yt.be,{PROXY}",
+    "DOMAIN-SUFFIX,googlevideo.com,{PROXY}",
+    "DOMAIN-SUFFIX,spotifycdn.com,{PROXY}",
+    "DOMAIN-SUFFIX,scdn.co,{PROXY}",
+    "DOMAIN-SUFFIX,tiktok.com,{PROXY}",
+    "DOMAIN-SUFFIX,tiktokcdn.com,{PROXY}",
+    "DOMAIN-SUFFIX,tiktokv.com,{PROXY}",
+    "DOMAIN-SUFFIX,musical.ly,{PROXY}",
+    "DOMAIN-SUFFIX,ttvnw.net,{PROXY}",
+    "DOMAIN-SUFFIX,hbo.com,{PROXY}",
+    "DOMAIN-SUFFIX,hbomax.com,{PROXY}",
+    "DOMAIN-SUFFIX,primevideo.com,{PROXY}",
+    "DOMAIN-SUFFIX,aiv-cdn.net,{PROXY}",
+    "DOMAIN-SUFFIX,telegram.me,{PROXY}",
+    "DOMAIN-SUFFIX,telegram.dog,{PROXY}",
+    "DOMAIN-SUFFIX,t.me,{PROXY}",
+    "DOMAIN-SUFFIX,telesco.pe,{PROXY}",
+    "DOMAIN-SUFFIX,twitter.com,{PROXY}",
+    "DOMAIN-SUFFIX,x.com,{PROXY}",
+    "DOMAIN-SUFFIX,t.co,{PROXY}",
+    "DOMAIN-SUFFIX,instagram.com,{PROXY}",
+    "DOMAIN-SUFFIX,cdninstagram.com,{PROXY}",
+    "DOMAIN-SUFFIX,facebook.com,{PROXY}",
+    "DOMAIN-SUFFIX,fb.com,{PROXY}",
+    "DOMAIN-SUFFIX,facebook.net,{PROXY}",
+    "DOMAIN-SUFFIX,whatsapp.com,{PROXY}",
+    "DOMAIN-SUFFIX,whatsapp.net,{PROXY}",
+    "DOMAIN-SUFFIX,discord.com,{PROXY}",
+    "DOMAIN-SUFFIX,discord.gg,{PROXY}",
+    "DOMAIN-SUFFIX,discordapp.com,{PROXY}",
+    "DOMAIN-SUFFIX,discordapp.net,{PROXY}",
+    "DOMAIN-SUFFIX,reddit.com,{PROXY}",
+    "DOMAIN-SUFFIX,redd.it,{PROXY}",
+    "DOMAIN-SUFFIX,redditmedia.com,{PROXY}",
+    "DOMAIN-SUFFIX,steampowered.com,{PROXY}",
+    "DOMAIN-SUFFIX,steamcontent.com,{PROXY}",
+    "DOMAIN-SUFFIX,steamstatic.com,{PROXY}",
+    "DOMAIN-SUFFIX,epicgames.com,{PROXY}",
+    "DOMAIN-SUFFIX,unrealengine.com,{PROXY}",
+    "DOMAIN-SUFFIX,nintendo.com,{PROXY}",
+    "DOMAIN-SUFFIX,nintendo.net,{PROXY}",
+    "DOMAIN-SUFFIX,battle.net,{PROXY}",
+    "DOMAIN-SUFFIX,blizzard.com,{PROXY}",
+    "DOMAIN-SUFFIX,riotgames.com,{PROXY}",
+    "DOMAIN-SUFFIX,leagueoflegends.com,{PROXY}",
+    "DOMAIN-KEYWORD,amazon,{PROXY}",
+    "DOMAIN-KEYWORD,google,{PROXY}",
+    "DOMAIN-KEYWORD,gmail,{PROXY}",
+    "DOMAIN-KEYWORD,youtube,{PROXY}",
+    "DOMAIN-KEYWORD,facebook,{PROXY}",
+    "DOMAIN-SUFFIX,fb.me,{PROXY}",
+    "DOMAIN-SUFFIX,fbcdn.net,{PROXY}",
+    "DOMAIN-KEYWORD,twitter,{PROXY}",
+    "DOMAIN-KEYWORD,instagram,{PROXY}",
+    "DOMAIN-KEYWORD,dropbox,{PROXY}",
+    "DOMAIN-SUFFIX,twimg.com,{PROXY}",
+    "DOMAIN-KEYWORD,blogspot,{PROXY}",
+    "DOMAIN-SUFFIX,youtu.be,{PROXY}",
+    "DOMAIN-KEYWORD,whatsapp,{PROXY}",
+    "DOMAIN-KEYWORD,admarvel,{PROXY}",
+    "DOMAIN-KEYWORD,admaster,{PROXY}",
+    "DOMAIN-KEYWORD,adsage,{PROXY}",
+    "DOMAIN-KEYWORD,adsmogo,{PROXY}",
+    "DOMAIN-KEYWORD,adsrvmedia,{PROXY}",
+    "DOMAIN-KEYWORD,adwords,{PROXY}",
+    "DOMAIN-KEYWORD,adservice,{PROXY}",
+    "DOMAIN-SUFFIX,appsflyer.com,{PROXY}",
+    "DOMAIN-KEYWORD,domob,{PROXY}",
+    "DOMAIN-SUFFIX,doubleclick.net,{PROXY}",
+    "DOMAIN-KEYWORD,duomeng,{PROXY}",
+    "DOMAIN-KEYWORD,dwtrack,{PROXY}",
+    "DOMAIN-KEYWORD,guanggao,{PROXY}",
+    "DOMAIN-KEYWORD,lianmeng,{PROXY}",
+    "DOMAIN-SUFFIX,mmstat.com,{PROXY}",
+    "DOMAIN-KEYWORD,mopub,{PROXY}",
+    "DOMAIN-KEYWORD,omgmta,{PROXY}",
+    "DOMAIN-KEYWORD,openx,{PROXY}",
+    "DOMAIN-KEYWORD,partnerad,{PROXY}",
+    "DOMAIN-KEYWORD,pingfore,{PROXY}",
+    "DOMAIN-KEYWORD,supersonicads,{PROXY}",
+    "DOMAIN-KEYWORD,uedas,{PROXY}",
+    "DOMAIN-KEYWORD,umeng,{PROXY}",
+    "DOMAIN-KEYWORD,usage,{PROXY}",
+    "DOMAIN-SUFFIX,vungle.com,{PROXY}",
+    "DOMAIN-KEYWORD,wlmonitor,{PROXY}",
+    "DOMAIN-KEYWORD,zjtoolbar,{PROXY}",
+    "DOMAIN-SUFFIX,9to5mac.com,{PROXY}",
+    "DOMAIN-SUFFIX,abpchina.org,{PROXY}",
+    "DOMAIN-SUFFIX,adblockplus.org,{PROXY}",
+    "DOMAIN-SUFFIX,adobe.com,{PROXY}",
+    "DOMAIN-SUFFIX,akamaized.net,{PROXY}",
+    "DOMAIN-SUFFIX,alfredapp.com,{PROXY}",
+    "DOMAIN-SUFFIX,amplitude.com,{PROXY}",
+    "DOMAIN-SUFFIX,ampproject.org,{PROXY}",
+    "DOMAIN-SUFFIX,android.com,{PROXY}",
+    "DOMAIN-SUFFIX,angularjs.org,{PROXY}",
+    "DOMAIN-SUFFIX,aolcdn.com,{PROXY}",
+    "DOMAIN-SUFFIX,apkpure.com,{PROXY}",
+    "DOMAIN-SUFFIX,appledaily.com,{PROXY}",
+    "DOMAIN-SUFFIX,appshopper.com,{PROXY}",
+    "DOMAIN-SUFFIX,appspot.com,{PROXY}",
+    "DOMAIN-SUFFIX,arcgis.com,{PROXY}",
+    "DOMAIN-SUFFIX,archive.org,{PROXY}",
+    "DOMAIN-SUFFIX,armorgames.com,{PROXY}",
+    "DOMAIN-SUFFIX,aspnetcdn.com,{PROXY}",
+    "DOMAIN-SUFFIX,att.com,{PROXY}",
+    "DOMAIN-SUFFIX,awsstatic.com,{PROXY}",
+    "DOMAIN-SUFFIX,azureedge.net,{PROXY}",
+    "DOMAIN-SUFFIX,azurewebsites.net,{PROXY}",
+    "DOMAIN-SUFFIX,bing.com,{PROXY}",
+    "DOMAIN-SUFFIX,bintray.com,{PROXY}",
+    "DOMAIN-SUFFIX,bit.com,{PROXY}",
+    "DOMAIN-SUFFIX,bit.ly,{PROXY}",
+    "DOMAIN-SUFFIX,bitbucket.org,{PROXY}",
+    "DOMAIN-SUFFIX,bjango.com,{PROXY}",
+    "DOMAIN-SUFFIX,bkrtx.com,{PROXY}",
+    "DOMAIN-SUFFIX,blog.com,{PROXY}",
+    "DOMAIN-SUFFIX,blogcdn.com,{PROXY}",
+    "DOMAIN-SUFFIX,blogger.com,{PROXY}",
+    "DOMAIN-SUFFIX,blogsmithmedia.com,{PROXY}",
+    "DOMAIN-SUFFIX,blogspot.com,{PROXY}",
+    "DOMAIN-SUFFIX,blogspot.hk,{PROXY}",
+    "DOMAIN-SUFFIX,bloomberg.com,{PROXY}",
+    "DOMAIN-SUFFIX,box.com,{PROXY}",
+    "DOMAIN-SUFFIX,box.net,{PROXY}",
+    "DOMAIN-SUFFIX,cachefly.net,{PROXY}",
+    "DOMAIN-SUFFIX,chromium.org,{PROXY}",
+    "DOMAIN-SUFFIX,cl.ly,{PROXY}",
+    "DOMAIN-SUFFIX,cloudflare.com,{PROXY}",
+    "DOMAIN-SUFFIX,cloudfront.net,{PROXY}",
+    "DOMAIN-SUFFIX,cloudmagic.com,{PROXY}",
+    "DOMAIN-SUFFIX,cmail19.com,{PROXY}",
+    "DOMAIN-SUFFIX,cnet.com,{PROXY}",
+    "DOMAIN-SUFFIX,cocoapods.org,{PROXY}",
+    "DOMAIN-SUFFIX,comodoca.com,{PROXY}",
+    "DOMAIN-SUFFIX,crashlytics.com,{PROXY}",
+    "DOMAIN-SUFFIX,culturedcode.com,{PROXY}",
+    "DOMAIN-SUFFIX,d.pr,{PROXY}",
+    "DOMAIN-SUFFIX,danilo.to,{PROXY}",
+    "DOMAIN-SUFFIX,dayone.me,{PROXY}",
+    "DOMAIN-SUFFIX,db.tt,{PROXY}",
+    "DOMAIN-SUFFIX,deskconnect.com,{PROXY}",
+    "DOMAIN-SUFFIX,disq.us,{PROXY}",
+    "DOMAIN-SUFFIX,disqus.com,{PROXY}",
+    "DOMAIN-SUFFIX,disquscdn.com,{PROXY}",
+    "DOMAIN-SUFFIX,dnsimple.com,{PROXY}",
+    "DOMAIN-SUFFIX,docker.com,{PROXY}",
+    "DOMAIN-SUFFIX,dribbble.com,{PROXY}",
+    "DOMAIN-SUFFIX,droplr.com,{PROXY}",
+    "DOMAIN-SUFFIX,duckduckgo.com,{PROXY}",
+    "DOMAIN-SUFFIX,dueapp.com,{PROXY}",
+    "DOMAIN-SUFFIX,dytt8.net,{PROXY}",
+    "DOMAIN-SUFFIX,edgecastcdn.net,{PROXY}",
+    "DOMAIN-SUFFIX,edgesuite.net,{PROXY}",
+    "DOMAIN-SUFFIX,engadget.com,{PROXY}",
+    "DOMAIN-SUFFIX,entrust.net,{PROXY}",
+    "DOMAIN-SUFFIX,eurekavpt.com,{PROXY}",
+    "DOMAIN-SUFFIX,evernote.com,{PROXY}",
+    "DOMAIN-SUFFIX,fabric.io,{PROXY}",
+    "DOMAIN-SUFFIX,fast.com,{PROXY}",
+    "DOMAIN-SUFFIX,fastly.net,{PROXY}",
+    "DOMAIN-SUFFIX,fc2.com,{PROXY}",
+    "DOMAIN-SUFFIX,feedburner.com,{PROXY}",
+    "DOMAIN-SUFFIX,feedly.com,{PROXY}",
+    "DOMAIN-SUFFIX,feedsportal.com,{PROXY}",
+    "DOMAIN-SUFFIX,fiftythree.com,{PROXY}",
+    "DOMAIN-SUFFIX,firebaseio.com,{PROXY}",
+    "DOMAIN-SUFFIX,flexibits.com,{PROXY}",
+    "DOMAIN-SUFFIX,flickr.com,{PROXY}",
+    "DOMAIN-SUFFIX,flipboard.com,{PROXY}",
+    "DOMAIN-SUFFIX,g.co,{PROXY}",
+    "DOMAIN-SUFFIX,gabia.net,{PROXY}",
+    "DOMAIN-SUFFIX,geni.us,{PROXY}",
+    "DOMAIN-SUFFIX,gfx.ms,{PROXY}",
+    "DOMAIN-SUFFIX,ggpht.com,{PROXY}",
+    "DOMAIN-SUFFIX,ghostnoteapp.com,{PROXY}",
+    "DOMAIN-SUFFIX,git.io,{PROXY}",
+    "DOMAIN-KEYWORD,github,{PROXY}",
+    "DOMAIN-SUFFIX,globalsign.com,{PROXY}",
+    "DOMAIN-SUFFIX,gmodules.com,{PROXY}",
+    "DOMAIN-SUFFIX,godaddy.com,{PROXY}",
+    "DOMAIN-SUFFIX,golang.org,{PROXY}",
+    "DOMAIN-SUFFIX,gongm.in,{PROXY}",
+    "DOMAIN-SUFFIX,goo.gl,{PROXY}",
+    "DOMAIN-SUFFIX,goodreaders.com,{PROXY}",
+    "DOMAIN-SUFFIX,goodreads.com,{PROXY}",
+    "DOMAIN-SUFFIX,gravatar.com,{PROXY}",
+    "DOMAIN-SUFFIX,gstatic.com,{PROXY}",
+    "DOMAIN-SUFFIX,gvt0.com,{PROXY}",
+    "DOMAIN-SUFFIX,hockeyapp.net,{PROXY}",
+    "DOMAIN-SUFFIX,hotmail.com,{PROXY}",
+    "DOMAIN-SUFFIX,icons8.com,{PROXY}",
+    "DOMAIN-SUFFIX,ifixit.com,{PROXY}",
+    "DOMAIN-SUFFIX,ift.tt,{PROXY}",
+    "DOMAIN-SUFFIX,ifttt.com,{PROXY}",
+    "DOMAIN-SUFFIX,iherb.com,{PROXY}",
+    "DOMAIN-SUFFIX,imageshack.us,{PROXY}",
+    "DOMAIN-SUFFIX,img.ly,{PROXY}",
+    "DOMAIN-SUFFIX,imgur.com,{PROXY}",
+    "DOMAIN-SUFFIX,imore.com,{PROXY}",
+    "DOMAIN-SUFFIX,instapaper.com,{PROXY}",
+    "DOMAIN-SUFFIX,ipn.li,{PROXY}",
+    "DOMAIN-SUFFIX,is.gd,{PROXY}",
+    "DOMAIN-SUFFIX,issuu.com,{PROXY}",
+    "DOMAIN-SUFFIX,itgonglun.com,{PROXY}",
+    "DOMAIN-SUFFIX,itun.es,{PROXY}",
+    "DOMAIN-SUFFIX,ixquick.com,{PROXY}",
+    "DOMAIN-SUFFIX,j.mp,{PROXY}",
+    "DOMAIN-SUFFIX,js.revsci.net,{PROXY}",
+    "DOMAIN-SUFFIX,jshint.com,{PROXY}",
+    "DOMAIN-SUFFIX,jtvnw.net,{PROXY}",
+    "DOMAIN-SUFFIX,justgetflux.com,{PROXY}",
+    "DOMAIN-SUFFIX,kat.cr,{PROXY}",
+    "DOMAIN-SUFFIX,klip.me,{PROXY}",
+    "DOMAIN-SUFFIX,libsyn.com,{PROXY}",
+    "DOMAIN-SUFFIX,linkedin.com,{PROXY}",
+    "DOMAIN-SUFFIX,line-apps.com,{PROXY}",
+    "DOMAIN-SUFFIX,linode.com,{PROXY}",
+    "DOMAIN-SUFFIX,lithium.com,{PROXY}",
+    "DOMAIN-SUFFIX,littlehj.com,{PROXY}",
+    "DOMAIN-SUFFIX,live.com,{PROXY}",
+    "DOMAIN-SUFFIX,live.net,{PROXY}",
+    "DOMAIN-SUFFIX,livefilestore.com,{PROXY}",
+    "DOMAIN-SUFFIX,llnwd.net,{PROXY}",
+    "DOMAIN-SUFFIX,macid.co,{PROXY}",
+    "DOMAIN-SUFFIX,macromedia.com,{PROXY}",
+    "DOMAIN-SUFFIX,macrumors.com,{PROXY}",
+    "DOMAIN-SUFFIX,mashable.com,{PROXY}",
+    "DOMAIN-SUFFIX,mathjax.org,{PROXY}",
+    "DOMAIN-SUFFIX,medium.com,{PROXY}",
+    "DOMAIN-SUFFIX,mega.co.nz,{PROXY}",
+    "DOMAIN-SUFFIX,mega.nz,{PROXY}",
+    "DOMAIN-SUFFIX,megaupload.com,{PROXY}",
+    "DOMAIN-SUFFIX,microsofttranslator.com,{PROXY}",
+    "DOMAIN-SUFFIX,mindnode.com,{PROXY}",
+    "DOMAIN-SUFFIX,mobile01.com,{PROXY}",
+    "DOMAIN-SUFFIX,modmyi.com,{PROXY}",
+    "DOMAIN-SUFFIX,msedge.net,{PROXY}",
+    "DOMAIN-SUFFIX,myfontastic.com,{PROXY}",
+    "DOMAIN-SUFFIX,name.com,{PROXY}",
+    "DOMAIN-SUFFIX,nextmedia.com,{PROXY}",
+    "DOMAIN-SUFFIX,nsstatic.net,{PROXY}",
+    "DOMAIN-SUFFIX,nssurge.com,{PROXY}",
+    "DOMAIN-SUFFIX,nyt.com,{PROXY}",
+    "DOMAIN-SUFFIX,nytimes.com,{PROXY}",
+    "DOMAIN-SUFFIX,omnigroup.com,{PROXY}",
+    "DOMAIN-SUFFIX,onedrive.com,{PROXY}",
+    "DOMAIN-SUFFIX,onenote.com,{PROXY}",
+    "DOMAIN-SUFFIX,ooyala.com,{PROXY}",
+    "DOMAIN-SUFFIX,openvpn.net,{PROXY}",
+    "DOMAIN-SUFFIX,openwrt.org,{PROXY}",
+    "DOMAIN-SUFFIX,orkut.com,{PROXY}",
+    "DOMAIN-SUFFIX,osxdaily.com,{PROXY}",
+    "DOMAIN-SUFFIX,outlook.com,{PROXY}",
+    "DOMAIN-SUFFIX,ow.ly,{PROXY}",
+    "DOMAIN-SUFFIX,paddleapi.com,{PROXY}",
+    "DOMAIN-SUFFIX,parallels.com,{PROXY}",
+    "DOMAIN-SUFFIX,parse.com,{PROXY}",
+    "DOMAIN-SUFFIX,pdfexpert.com,{PROXY}",
+    "DOMAIN-SUFFIX,periscope.tv,{PROXY}",
+    "DOMAIN-SUFFIX,pinboard.in,{PROXY}",
+    "DOMAIN-SUFFIX,pinterest.com,{PROXY}",
+    "DOMAIN-SUFFIX,pixelmator.com,{PROXY}",
+    "DOMAIN-SUFFIX,pixiv.net,{PROXY}",
+    "DOMAIN-SUFFIX,playpcesor.com,{PROXY}",
+    "DOMAIN-SUFFIX,playstation.com,{PROXY}",
+    "DOMAIN-SUFFIX,playstation.com.hk,{PROXY}",
+    "DOMAIN-SUFFIX,playstation.net,{PROXY}",
+    "DOMAIN-SUFFIX,playstationnetwork.com,{PROXY}",
+    "DOMAIN-SUFFIX,pushwoosh.com,{PROXY}",
+    "DOMAIN-SUFFIX,rime.im,{PROXY}",
+    "DOMAIN-SUFFIX,servebom.com,{PROXY}",
+    "DOMAIN-SUFFIX,sfx.ms,{PROXY}",
+    "DOMAIN-SUFFIX,shadowsocks.org,{PROXY}",
+    "DOMAIN-SUFFIX,sharethis.com,{PROXY}",
+    "DOMAIN-SUFFIX,shazam.com,{PROXY}",
+    "DOMAIN-SUFFIX,skype.com,{PROXY}",
+    "DOMAIN-SUFFIX,smartdns.com,{PROXY}",
+    "DOMAIN-SUFFIX,smartmailcloud.com,{PROXY}",
+    "DOMAIN-SUFFIX,sndcdn.com,{PROXY}",
+    "DOMAIN-SUFFIX,sony.com,{PROXY}",
+    "DOMAIN-SUFFIX,soundcloud.com,{PROXY}",
+    "DOMAIN-SUFFIX,sourceforge.net,{PROXY}",
+    "DOMAIN-SUFFIX,spotify.com,{PROXY}",
+    "DOMAIN-SUFFIX,squarespace.com,{PROXY}",
+    "DOMAIN-SUFFIX,sstatic.net,{PROXY}",
+    "DOMAIN-SUFFIX,st.luluku.pw,{PROXY}",
+    "DOMAIN-SUFFIX,stackoverflow.com,{PROXY}",
+    "DOMAIN-SUFFIX,startpage.com,{PROXY}",
+    "DOMAIN-SUFFIX,staticflickr.com,{PROXY}",
+    "DOMAIN-SUFFIX,steamcommunity.com,{PROXY}",
+    "DOMAIN-SUFFIX,symauth.com,{PROXY}",
+    "DOMAIN-SUFFIX,symcb.com,{PROXY}",
+    "DOMAIN-SUFFIX,symcd.com,{PROXY}",
+    "DOMAIN-SUFFIX,tapbots.com,{PROXY}",
+    "DOMAIN-SUFFIX,tapbots.net,{PROXY}",
+    "DOMAIN-SUFFIX,tdesktop.com,{PROXY}",
+    "DOMAIN-SUFFIX,techcrunch.com,{PROXY}",
+    "DOMAIN-SUFFIX,techsmith.com,{PROXY}",
+    "DOMAIN-SUFFIX,thepiratebay.org,{PROXY}",
+    "DOMAIN-SUFFIX,theverge.com,{PROXY}",
+    "DOMAIN-SUFFIX,time.com,{PROXY}",
+    "DOMAIN-SUFFIX,timeinc.net,{PROXY}",
+    "DOMAIN-SUFFIX,tiny.cc,{PROXY}",
+    "DOMAIN-SUFFIX,tinypic.com,{PROXY}",
+    "DOMAIN-SUFFIX,tmblr.co,{PROXY}",
+    "DOMAIN-SUFFIX,todoist.com,{PROXY}",
+    "DOMAIN-SUFFIX,trello.com,{PROXY}",
+    "DOMAIN-SUFFIX,trustasiassl.com,{PROXY}",
+    "DOMAIN-SUFFIX,tumblr.co,{PROXY}",
+    "DOMAIN-SUFFIX,tumblr.com,{PROXY}",
+    "DOMAIN-SUFFIX,tweetdeck.com,{PROXY}",
+    "DOMAIN-SUFFIX,tweetmarker.net,{PROXY}",
+    "DOMAIN-SUFFIX,twitch.tv,{PROXY}",
+    "DOMAIN-SUFFIX,txmblr.com,{PROXY}",
+    "DOMAIN-SUFFIX,typekit.net,{PROXY}",
+    "DOMAIN-SUFFIX,ubertags.com,{PROXY}",
+    "DOMAIN-SUFFIX,ublock.org,{PROXY}",
+    "DOMAIN-SUFFIX,ubnt.com,{PROXY}",
+    "DOMAIN-SUFFIX,ulyssesapp.com,{PROXY}",
+    "DOMAIN-SUFFIX,urchin.com,{PROXY}",
+    "DOMAIN-SUFFIX,usertrust.com,{PROXY}",
+    "DOMAIN-SUFFIX,v.gd,{PROXY}",
+    "DOMAIN-SUFFIX,v2ex.com,{PROXY}",
+    "DOMAIN-SUFFIX,vimeo.com,{PROXY}",
+    "DOMAIN-SUFFIX,vimeocdn.com,{PROXY}",
+    "DOMAIN-SUFFIX,vine.co,{PROXY}",
+    "DOMAIN-SUFFIX,vivaldi.com,{PROXY}",
+    "DOMAIN-SUFFIX,vox-cdn.com,{PROXY}",
+    "DOMAIN-SUFFIX,vsco.co,{PROXY}",
+    "DOMAIN-SUFFIX,vultr.com,{PROXY}",
+    "DOMAIN-SUFFIX,w.org,{PROXY}",
+    "DOMAIN-SUFFIX,w3schools.com,{PROXY}",
+    "DOMAIN-SUFFIX,webtype.com,{PROXY}",
+    "DOMAIN-SUFFIX,wikiwand.com,{PROXY}",
+    "DOMAIN-SUFFIX,wikileaks.org,{PROXY}",
+    "DOMAIN-SUFFIX,wikimedia.org,{PROXY}",
+    "DOMAIN-SUFFIX,wikipedia.com,{PROXY}",
+    "DOMAIN-SUFFIX,wikipedia.org,{PROXY}",
+    "DOMAIN-SUFFIX,windows.com,{PROXY}",
+    "DOMAIN-SUFFIX,windows.net,{PROXY}",
+    "DOMAIN-SUFFIX,wire.com,{PROXY}",
+    "DOMAIN-SUFFIX,wordpress.com,{PROXY}",
+    "DOMAIN-SUFFIX,workflowy.com,{PROXY}",
+    "DOMAIN-SUFFIX,wp.com,{PROXY}",
+    "DOMAIN-SUFFIX,wsj.com,{PROXY}",
+    "DOMAIN-SUFFIX,wsj.net,{PROXY}",
+    "DOMAIN-SUFFIX,xda-developers.com,{PROXY}",
+    "DOMAIN-SUFFIX,xeeno.com,{PROXY}",
+    "DOMAIN-SUFFIX,xiti.com,{PROXY}",
+    "DOMAIN-SUFFIX,yahoo.com,{PROXY}",
+    "DOMAIN-SUFFIX,yimg.com,{PROXY}",
+    "DOMAIN-SUFFIX,ying.com,{PROXY}",
+    "DOMAIN-SUFFIX,yoyo.org,{PROXY}",
+    "DOMAIN-SUFFIX,ytimg.com,{PROXY}",
+    "DOMAIN-SUFFIX,telegra.ph,{PROXY}",
+    "DOMAIN-SUFFIX,telegram.org,{PROXY}",
+    "IP-CIDR,91.105.192.0/23,{PROXY},no-resolve",
+    "IP-CIDR,91.108.4.0/22,{PROXY},no-resolve",
+    "IP-CIDR,91.108.8.0/21,{PROXY},no-resolve",
+    "IP-CIDR,91.108.16.0/22,{PROXY},no-resolve",
+    "IP-CIDR,91.108.20.0/22,{PROXY},no-resolve",
+    "IP-CIDR,91.108.56.0/22,{PROXY},no-resolve",
+    "IP-CIDR,149.154.160.0/20,{PROXY},no-resolve",
+    "IP-CIDR,185.76.151.0/24,{PROXY},no-resolve",
+    "IP-CIDR6,2001:67c:4e8::/48,{PROXY},no-resolve",
+    "IP-CIDR6,2001:b28:f23c::/48,{PROXY},no-resolve",
+    "IP-CIDR6,2001:b28:f23d::/48,{PROXY},no-resolve",
+    "IP-CIDR6,2001:b28:f23f::/48,{PROXY},no-resolve",
+    "IP-CIDR6,2a0a:f280::/32,{PROXY},no-resolve",
+    "IP-CIDR,120.232.181.162/32,{PROXY},no-resolve",
+    "IP-CIDR,120.241.147.226/32,{PROXY},no-resolve",
+    "IP-CIDR,120.253.253.226/32,{PROXY},no-resolve",
+    "IP-CIDR,120.253.255.162/32,{PROXY},no-resolve",
+    "IP-CIDR,120.253.255.34/32,{PROXY},no-resolve",
+    "IP-CIDR,120.253.255.98/32,{PROXY},no-resolve",
+    "IP-CIDR,180.163.150.162/32,{PROXY},no-resolve",
+    "IP-CIDR,180.163.150.34/32,{PROXY},no-resolve",
+    "IP-CIDR,180.163.151.162/32,{PROXY},no-resolve",
+    "IP-CIDR,180.163.151.34/32,{PROXY},no-resolve",
+    "IP-CIDR,203.208.39.0/24,{PROXY},no-resolve",
+    "IP-CIDR,203.208.40.0/24,{PROXY},no-resolve",
+    "IP-CIDR,203.208.41.0/24,{PROXY},no-resolve",
+    "IP-CIDR,203.208.43.0/24,{PROXY},no-resolve",
+    "IP-CIDR,203.208.50.0/24,{PROXY},no-resolve",
+    "IP-CIDR,220.181.174.162/32,{PROXY},no-resolve",
+    "IP-CIDR,220.181.174.226/32,{PROXY},no-resolve",
+    "IP-CIDR,220.181.174.34/32,{PROXY},no-resolve",
+    "DOMAIN,injections.adguard.org,DIRECT",
+    "DOMAIN,local.adguard.org,DIRECT",
+    "DOMAIN-SUFFIX,lan,DIRECT",
+    "DOMAIN-SUFFIX,local,DIRECT",
+    "IP-CIDR,127.0.0.0/8,DIRECT",
+    "IP-CIDR,172.16.0.0/12,DIRECT",
+    "IP-CIDR,192.168.0.0/16,DIRECT",
+    "IP-CIDR,10.0.0.0/8,DIRECT",
+    "IP-CIDR,17.0.0.0/8,DIRECT",
+    "IP-CIDR,100.64.0.0/10,DIRECT",
+    "IP-CIDR,224.0.0.0/4,DIRECT",
+    "IP-CIDR6,fe80::/10,DIRECT",
+    "IP-CIDR6,2620:149:a44::/48,DIRECT,no-resolve",
+    "IP-CIDR6,2403:300:a42::/48,DIRECT,no-resolve",
+    "IP-CIDR6,2403:300:a51::/48,DIRECT,no-resolve",
+    "IP-CIDR6,2a01:b740:a42::/48,DIRECT,no-resolve",
+    "DOMAIN-SUFFIX,cn,DIRECT",
+    "DOMAIN-KEYWORD,-cn,DIRECT",
+    "GEOIP,CN,DIRECT",
+    "MATCH,{PROXY}",
+]
+
+
+def build_clash_rules(primary_group, direct_ips=None):
+    rule_lines = []
+    template_set = set(DEFAULT_CLASH_RULE_TEMPLATES)
+    seen_cidrs = set()
+    for raw_ip in direct_ips or []:
+        ip_s = str(raw_ip or "").strip()
+        if not ip_s:
+            continue
+        try:
+            addr = ipaddress.ip_address(ip_s)
+        except ValueError:
+            continue
+        if addr.version == 4:
+            cidr_rule = f"IP-CIDR,{addr}/32,DIRECT,no-resolve"
+        else:
+            cidr_rule = f"IP-CIDR6,{addr}/128,DIRECT,no-resolve"
+        if cidr_rule not in seen_cidrs and cidr_rule not in template_set:
+            seen_cidrs.add(cidr_rule)
+            rule_lines.append(f"  - {yaml_sq(cidr_rule)}")
+    for tpl in DEFAULT_CLASH_RULE_TEMPLATES:
+        rendered = tpl.replace("{PROXY}", str(primary_group))
+        rule_lines.append(f"  - {yaml_sq(rendered)}")
+    return rule_lines
 
 
 def get_clash_header():
@@ -1142,19 +1902,10 @@ def get_clash_header():
                 break
             header.append(line.rstrip("\n"))
         if header:
-            return "\n".join(header)
-    return "\n".join([
-        "port: 7890",
-        "socks-port: 7891",
-        "mixed-port: 7892",
-        "allow-lan: false",
-        "bind-address: '*'",
-        "mode: rule",
-        "log-level: info",
-        "ipv6: true",
-        "find-process-mode: strict",
-        "external-controller: '127.0.0.1:9090'",
-    ])
+            top_keys = {ln.strip() for ln in header if ln and not ln[0].isspace()}
+            if "dns:" in top_keys and "tun:" in top_keys:
+                return "\n".join(header)
+    return DEFAULT_CLASH_HEADER
 
 
 def build_export_artifacts(state):
@@ -1163,6 +1914,7 @@ def build_export_artifacts(state):
     server_ip = state.get("server_ip") or detect_server_ip()
 
     proxies = []
+    main_proxies = []
     main_names = []
     main_links = []
 
@@ -1177,6 +1929,7 @@ def build_export_artifacts(state):
         p, link = inbound_to_proxy_and_link(ib, c_ip, name, m)
         if p:
             proxies.append(p)
+            main_proxies.append(p)
             main_names.append(name)
         if m.get("share_link"):
             main_links.append(m["share_link"])
@@ -1201,44 +1954,154 @@ def build_export_artifacts(state):
         if g_members:
             home_groups.append((g_name, g_members))
 
-    all_links = home_links + main_links
+    direct_grp = state.get("direct_group") or {}
+    direct_name = direct_grp.get("name") or "原生直连"
+    direct_names = []
+    direct_links = []
+    for ib in direct_grp.get("dedicated_inbounds", []):
+        tag = ib.get("tag", "")
+        ib_meta = ib.get("meta", {})
+        name = ib_meta.get("name") or tag
+        p, link = inbound_to_proxy_and_link(ib, server_ip, name, ib_meta)
+        if p:
+            proxies.append(p)
+            direct_names.append(name)
+        if link:
+            direct_links.append(link)
+
+    all_links = home_links + main_links + direct_links
+    warp_group_name = "WARP解锁" if direct_names else "原节点(WARP解锁)"
+
+    clash_relay = state.get("clash_relay") or {}
+    front_group = str(clash_relay.get("front_group") or "").strip()
+    front_proxies = [copy.deepcopy(fp) for fp in (clash_relay.get("front_proxies") or []) if isinstance(fp, dict) and fp.get("name")]
+    front_names = [fp["name"] for fp in front_proxies]
+    relay_direct_ips = []
+    if front_group and front_proxies and main_proxies:
+        relay_prefix = str(clash_relay.get("prefix") or "中转-")
+        relay_name_map = clash_relay.get("name_map") or {}
+        relay_order = clash_relay.get("relay_order") or []
+        main_by_name = {mp["name"]: mp for mp in main_proxies}
+        ordered_main = [main_by_name[n] for n in relay_order if n in main_by_name]
+        ordered_set = {mp["name"] for mp in ordered_main}
+        for mp in main_proxies:
+            if mp["name"] not in ordered_set:
+                ordered_main.append(mp)
+        relayed_proxies = []
+        relayed_names = []
+        for mp in ordered_main:
+            rp = copy.deepcopy(mp)
+            orig_name = mp["name"]
+            r_name = str(relay_name_map.get(orig_name) or f"{relay_prefix}{orig_name}")
+            rp["name"] = r_name
+            rp["dialer-proxy"] = front_group
+            relayed_proxies.append(rp)
+            relayed_names.append(r_name)
+        proxies = relayed_proxies + proxies + front_proxies
+        main_names = relayed_names + main_names
+        for fp in front_proxies:
+            srv = str(fp.get("server") or "").strip()
+            if srv and srv not in relay_direct_ips:
+                relay_direct_ips.append(srv)
+    else:
+        front_group = ""
+        front_names = []
 
     lines = [get_clash_header(), "proxies:"]
     for p in proxies:
         lines.append(format_clash_proxy_yaml(p))
 
     lines.append("proxy-groups:")
-    lines.append("  - name: 节点选择")
-    lines.append("    type: select")
-    lines.append("    proxies:")
-    for g_name, _ in home_groups:
-        lines.append(f"      - {yaml_sq(g_name)}")
-    if main_names:
-        lines.append("      - '原节点(WARP解锁)'")
-    for p in proxies:
-        lines.append(f"      - {yaml_sq(p['name'])}")
-
-    for g_name, g_members in home_groups:
+    if len(home_groups) == 1:
+        g_name, g_members = home_groups[0]
+        primary_group = g_name
         lines.append(f"  - name: {yaml_sq(g_name)}")
         lines.append("    type: select")
         lines.append("    proxies:")
         for mname in g_members:
             lines.append(f"      - {yaml_sq(mname)}")
-
-    if main_names:
-        lines.append("  - name: '原节点(WARP解锁)'")
+        if main_names:
+            lines.append(f"      - {yaml_sq(warp_group_name)}")
+        if direct_names:
+            lines.append(f"      - {yaml_sq(direct_name)}")
+        if main_names:
+            lines.append(f"  - name: {yaml_sq(warp_group_name)}")
+            lines.append("    type: select")
+            lines.append("    proxies:")
+            for mname in main_names:
+                lines.append(f"      - {yaml_sq(mname)}")
+        if direct_names:
+            lines.append(f"  - name: {yaml_sq(direct_name)}")
+            lines.append("    type: select")
+            lines.append("    proxies:")
+            for mname in direct_names:
+                lines.append(f"      - {yaml_sq(mname)}")
+    elif len(home_groups) == 0:
+        primary_group = "节点选择"
+        lines.append("  - name: 节点选择")
         lines.append("    type: select")
         lines.append("    proxies:")
-        for mname in main_names:
-            lines.append(f"      - {yaml_sq(mname)}")
+        if direct_names:
+            if main_names:
+                lines.append(f"      - {yaml_sq(warp_group_name)}")
+            lines.append(f"      - {yaml_sq(direct_name)}")
+            if main_names:
+                lines.append(f"  - name: {yaml_sq(warp_group_name)}")
+                lines.append("    type: select")
+                lines.append("    proxies:")
+                for mname in main_names:
+                    lines.append(f"      - {yaml_sq(mname)}")
+            lines.append(f"  - name: {yaml_sq(direct_name)}")
+            lines.append("    type: select")
+            lines.append("    proxies:")
+            for mname in direct_names:
+                lines.append(f"      - {yaml_sq(mname)}")
+        else:
+            for mname in (main_names or [p["name"] for p in proxies]):
+                lines.append(f"      - {yaml_sq(mname)}")
+    else:
+        primary_group = "节点选择"
+        lines.append("  - name: 节点选择")
+        lines.append("    type: select")
+        lines.append("    proxies:")
+        for g_name, _ in home_groups:
+            lines.append(f"      - {yaml_sq(g_name)}")
+        if main_names:
+            lines.append(f"      - {yaml_sq(warp_group_name)}")
+        if direct_names:
+            lines.append(f"      - {yaml_sq(direct_name)}")
+        for g_name, g_members in home_groups:
+            lines.append(f"  - name: {yaml_sq(g_name)}")
+            lines.append("    type: select")
+            lines.append("    proxies:")
+            for mname in g_members:
+                lines.append(f"      - {yaml_sq(mname)}")
+        if main_names:
+            lines.append(f"  - name: {yaml_sq(warp_group_name)}")
+            lines.append("    type: select")
+            lines.append("    proxies:")
+            for mname in main_names:
+                lines.append(f"      - {yaml_sq(mname)}")
+        if direct_names:
+            lines.append(f"  - name: {yaml_sq(direct_name)}")
+            lines.append("    type: select")
+            lines.append("    proxies:")
+            for mname in direct_names:
+                lines.append(f"      - {yaml_sq(mname)}")
+
+    if front_group and front_names:
+        lines.append(f"  - name: {yaml_sq(front_group)}")
+        lines.append("    type: select")
+        lines.append("    proxies:")
+        for fname in front_names:
+            lines.append(f"      - {yaml_sq(fname)}")
+
+    direct_ips = list(relay_direct_ips)
+    if server_ip and server_ip not in direct_ips:
+        direct_ips.append(server_ip)
 
     lines.append("rules:")
-    lines.append(f"  - IP-CIDR,{server_ip}/32,DIRECT,no-resolve")
-    for suf in CLASH_GOOGLE_SUFFIXES:
-        lines.append(f"  - DOMAIN-SUFFIX,{suf},节点选择")
-    lines.append("  - GEOIP,PRIVATE,DIRECT,no-resolve")
-    lines.append("  - GEOIP,CN,DIRECT")
-    lines.append("  - MATCH,节点选择")
+    lines.extend(build_clash_rules(primary_group, direct_ips=direct_ips))
 
     clash_yaml_str = "\n".join(lines) + "\n"
     sub_all_b64 = base64.b64encode(("\n".join(all_links) + ("\n" if all_links else "")).encode("utf-8")).decode("ascii")
@@ -1347,11 +2210,18 @@ def list_all_inbounds_with_status(state):
             home_tag_owner[t] = (hid, hlabel, False)
 
     warp_rules = state.get("warp_rules", {})
+    direct_grp = state.get("direct_group") or {}
+    direct_label = direct_grp.get("name") or "原生直连"
+    direct_tag_set = {
+        ib.get("tag") for ib in direct_grp.get("dedicated_inbounds", []) if ib.get("tag")
+    }
 
     def describe_status(tag):
         if tag in home_tag_owner:
             _, hlabel, _ = home_tag_owner[tag]
             return f"家宽:{hlabel}"
+        if tag in direct_tag_set:
+            return direct_label
         mode = warp_rules.get(tag)
         if mode == "google":
             return "WARP(仅Google/AI)"
@@ -1371,7 +2241,7 @@ def list_all_inbounds_with_status(state):
             "port": ib.get("listen_port", ""),
             "source": "main",
             "status": describe_status(tag),
-            "home_locked": tag in home_tag_owner,
+            "home_locked": tag in home_tag_owner or tag in direct_tag_set,
         })
 
     for hid, hp in state.get("home_proxies", {}).items():
@@ -1387,6 +2257,19 @@ def list_all_inbounds_with_status(state):
                 "status": describe_status(tag),
                 "home_locked": True,
             })
+
+    for ib in direct_grp.get("dedicated_inbounds", []):
+        tag = ib.get("tag", "")
+        name = ib.get("meta", {}).get("name") or tag
+        items.append({
+            "tag": tag,
+            "name": name,
+            "type": ib.get("type", ""),
+            "port": ib.get("listen_port", ""),
+            "source": "direct",
+            "status": direct_label,
+            "home_locked": True,
+        })
     return items
 
 
@@ -1515,6 +2398,7 @@ def generate_dedicated_inbounds(state, prefix_id, label_prefix, proto_ids, ports
                 "tag": tag,
                 "listen": "::",
                 "listen_port": int(port),
+                "tcp_fast_open": True,
                 "users": [{"uuid": uuid, "flow": "xtls-rprx-vision"}],
                 "tls": {
                     "enabled": True,
@@ -1569,6 +2453,8 @@ def generate_dedicated_inbounds(state, prefix_id, label_prefix, proto_ids, ports
                 "tag": tag,
                 "listen": "::",
                 "listen_port": int(port),
+                "up_mbps": 500,
+                "down_mbps": 1000,
                 "users": [{"password": pw}],
                 "tls": {
                     "enabled": True,
@@ -1588,6 +2474,7 @@ def generate_dedicated_inbounds(state, prefix_id, label_prefix, proto_ids, ports
                 "tag": tag,
                 "listen": "::",
                 "listen_port": int(port),
+                "tcp_fast_open": True,
                 "method": method,
                 "password": pw,
                 "meta": {"name": name},
@@ -1602,6 +2489,7 @@ def generate_dedicated_inbounds(state, prefix_id, label_prefix, proto_ids, ports
                 "tag": tag,
                 "listen": "::",
                 "listen_port": int(port),
+                "tcp_fast_open": True,
                 "users": [{"username": u, "password": pw}],
                 "meta": {"name": name},
             })
@@ -1678,6 +2566,160 @@ def parse_socks_uri(raw):
         except Exception:
             pass
     return host, int(port), user, pw
+
+
+def parse_home_uri(raw):
+    raw = raw.strip()
+    if not raw:
+        return None
+    if raw.startswith("socks5://") or raw.startswith("socks://"):
+        parsed = parse_socks_uri(raw)
+        if not parsed:
+            return None
+        host, port, user, pw = parsed
+        return {
+            "outbound_type": "socks",
+            "server": host,
+            "port": int(port),
+            "username": user,
+            "password": pw,
+            "method": "",
+        }
+    if raw.startswith("ss://"):
+        body = raw[5:].split("#", 1)[0].split("?", 1)[0]
+        if "@" not in body:
+            try:
+                padded = body + "=" * ((4 - len(body) % 4) % 4)
+                body = base64.urlsafe_b64decode(padded).decode("utf-8")
+            except Exception:
+                return None
+        if "@" not in body:
+            return None
+        userinfo, hostport = body.rsplit("@", 1)
+        if hostport.startswith("[") and "]:" in hostport:
+            host, port_s = hostport[1:].split("]:", 1)
+        elif ":" in hostport:
+            host, port_s = hostport.rsplit(":", 1)
+        else:
+            return None
+        if not host or not port_s.isdigit():
+            return None
+        port = int(port_s)
+        if not (1 <= port <= 65535):
+            return None
+        if ":" in userinfo:
+            m_raw, pw_raw = userinfo.split(":", 1)
+            method = urllib.parse.unquote(m_raw)
+            pw = urllib.parse.unquote(pw_raw)
+        else:
+            try:
+                padded = userinfo + "=" * ((4 - len(userinfo) % 4) % 4)
+                decoded = base64.urlsafe_b64decode(padded).decode("utf-8")
+            except Exception:
+                return None
+            if ":" not in decoded:
+                return None
+            method, pw = decoded.split(":", 1)
+        if not method or not pw:
+            return None
+        return {
+            "outbound_type": "shadowsocks",
+            "server": host,
+            "port": port,
+            "username": "",
+            "password": pw,
+            "method": method,
+        }
+    return None
+
+
+def probe_ss_outbound(server, port, method, password):
+    t0 = time.perf_counter()
+    try:
+        s = socket.create_connection((server, int(port)), timeout=5)
+        tcp_ms = (time.perf_counter() - t0) * 1000.0
+        s.close()
+    except Exception as e:
+        return {"ok": False, "error": f"TCP 连接失败: {e}"}
+
+    if not os.path.exists(SINGBOX_BIN):
+        return {"ok": False, "tcp_ms": tcp_ms, "error": "sing-box 二进制不存在，无法探测 SS 出站"}
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as ls:
+        ls.bind(("127.0.0.1", 0))
+        local_port = ls.getsockname()[1]
+
+    cfg = {
+        "log": {"level": "error"},
+        "dns": {"servers": [{"type": "udp", "tag": "dns-local", "server": "1.1.1.1"}]},
+        "inbounds": [{"type": "socks", "tag": "t-in", "listen": "127.0.0.1", "listen_port": local_port}],
+        "outbounds": [
+            {
+                "type": "shadowsocks",
+                "tag": "ss-out",
+                "server": server,
+                "server_port": int(port),
+                "method": method,
+                "password": password,
+            },
+            {"type": "direct", "tag": "direct"},
+        ],
+        "route": {
+            "rules": [{"inbound": ["t-in"], "action": "route", "outbound": "ss-out"}],
+            "final": "direct",
+            "default_domain_resolver": {"server": "dns-local", "strategy": "prefer_ipv4"},
+        },
+    }
+
+    fd, tmp_path = tempfile.mkstemp(prefix=".ss-probe.", suffix=".json", dir="/tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(cfg, f)
+
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [SINGBOX_BIN, "run", "-c", tmp_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.time() + 3.0
+        ready = False
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                cs = socket.create_connection(("127.0.0.1", local_port), timeout=0.3)
+                cs.close()
+                ready = True
+                break
+            except Exception:
+                time.sleep(0.1)
+        if not ready:
+            return {"ok": False, "tcp_ms": tcp_ms, "error": "临时 sing-box SS 探测实例启动超时或失败"}
+        res = probe_socks5("127.0.0.1", local_port)
+        res["tcp_ms"] = tcp_ms
+        return res
+    except Exception as e:
+        return {"ok": False, "tcp_ms": tcp_ms, "error": f"SS 出站探测异常: {e}"}
+    finally:
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+def probe_home_spec(spec):
+    if spec.get("outbound_type") == "shadowsocks" or (not spec.get("outbound_type") and spec.get("method")):
+        return probe_ss_outbound(spec["server"], spec["port"], spec.get("method", ""), spec.get("password", ""))
+    return probe_socks5(spec["server"], spec["port"], spec.get("username", ""), spec.get("password", ""))
 
 
 def print_home_node_links(hp, server_ip):
@@ -1834,30 +2876,59 @@ def cmd_warp_menu():
             error("无效选项")
 
 
+def _prompt_home_endpoint():
+    raw_uri = input("请输入家宽/中转出口地址 (支持 socks5://user:pass@ip:port 或 ss://..., 直接回车分步输入): ").strip()
+    if raw_uri:
+        parsed = parse_home_uri(raw_uri)
+        if not parsed:
+            error("出口地址格式无效（仅支持 socks5:// / socks:// / ss://）")
+            return None
+        return parsed
+    server = input("请输入家宽 IP/域名: ").strip()
+    if not server:
+        error("地址不能为空")
+        return None
+    port_s = input("请输入家宽端口: ").strip()
+    if not port_s.isdigit() or not (1 <= int(port_s) <= 65535):
+        error("端口无效")
+        return None
+    username = input("请输入用户名 (可为空): ").strip()
+    password = input("请输入密码 (可为空): ").strip()
+    return {
+        "outbound_type": "socks",
+        "server": server,
+        "port": int(port_s),
+        "username": username,
+        "password": password,
+        "method": "",
+    }
+
+
+def _probe_and_confirm_home(spec):
+    info(f"正在检测家宽/中转出口连通性 ({spec['server']}:{spec['port']})...")
+    probe = probe_home_spec(spec)
+    if probe.get("ok"):
+        success(
+            f"连通正常！TCP延迟={probe['tcp_ms']:.1f}ms | 出口={probe['ip_info']} | "
+            f"Google地区={probe['google_country']} | UDP={'支持' if probe['udp_ok'] else '不支持'}"
+        )
+        return True
+    warn(f"连通性检测未通过: {probe.get('error')}")
+    cont = input("连通性检测未通过，是否仍要继续保存? (y/N): ").strip().lower()
+    if cont != "y":
+        info("已取消操作。")
+        return False
+    return True
+
+
 def cmd_home_add():
     state = bootstrap_state()
     print("\n========================================")
-    info("         追加家宽出口 (SOCKS5)")
+    info("       追加家宽 / 中转出口 (SOCKS5 / SS)")
     print("========================================")
-    raw_uri = input("请输入 SOCKS5 地址 (如 socks5://user:pass@ip:port，直接回车分步输入): ").strip()
-    if raw_uri:
-        parsed = parse_socks_uri(raw_uri)
-        if not parsed:
-            error("SOCKS5 地址格式无效")
-            return
-        server, port, username, password = parsed
-    else:
-        server = input("请输入家宽 IP/域名: ").strip()
-        if not server:
-            error("地址不能为空")
-            return
-        port_s = input("请输入家宽端口: ").strip()
-        if not port_s.isdigit() or not (1 <= int(port_s) <= 65535):
-            error("端口无效")
-            return
-        port = int(port_s)
-        username = input("请输入用户名 (可为空): ").strip()
-        password = input("请输入密码 (可为空): ").strip()
+    spec = _prompt_home_endpoint()
+    if not spec:
+        return
 
     existing_hps = state.get("home_proxies", {})
     next_num = 1
@@ -1867,19 +2938,8 @@ def cmd_home_add():
     default_name = f"家宽出口-{next_num}" if existing_hps else "家宽出口"
     name = input(f"请输入家宽备注/分组名称 (默认: {default_name}): ").strip() or default_name
 
-    info(f"正在检测家宽连通性 ({server}:{port})...")
-    probe = probe_socks5(server, port, username, password)
-    if probe.get("ok"):
-        success(
-            f"连通正常！TCP延迟={probe['tcp_ms']:.1f}ms | 出口={probe['ip_info']} | "
-            f"Google地区={probe['google_country']} | UDP={'支持' if probe['udp_ok'] else '不支持'}"
-        )
-    else:
-        warn(f"连通性检测未通过: {probe.get('error')}")
-        cont = input("连通性检测未通过，是否仍要继续保存? (y/N): ").strip().lower()
-        if cont != "y":
-            info("已取消追加。")
-            return
+    if not _probe_and_confirm_home(spec):
+        return
 
     print("\n请选择入站绑定方式:")
     print("  1) 为该家宽新增一组独立协议入站 (VLESS/Hysteria2/SS-2022/SOCKS5)")
@@ -1924,17 +2984,19 @@ def cmd_home_add():
         "tag": ob_tag,
         "name": name,
         "group_name": name,
-        "server": server,
-        "port": int(port),
-        "username": username,
-        "password": password,
+        "outbound_type": spec["outbound_type"],
+        "server": spec["server"],
+        "port": int(spec["port"]),
+        "method": spec.get("method", ""),
+        "username": spec.get("username", ""),
+        "password": spec.get("password", ""),
         "attached_inbounds": attached,
         "dedicated_inbounds": ded_inbounds,
     }
 
     if apply_state(new_state, new_files=new_files):
         open_firewall_ports(ded_inbounds)
-        success(f"家宽出口 [{name}] ({server}:{port}) 已添加并生效！")
+        success(f"家宽出口 [{name}] ({spec['server']}:{spec['port']}) 已添加并生效！")
         if ded_inbounds:
             info("新增节点分享链接:")
             print_home_node_links(new_state["home_proxies"][hid], new_state["server_ip"])
@@ -1962,9 +3024,10 @@ def cmd_home_manage():
         print("  1) 删除某个已追加的家宽出口")
         print("  2) 给已有家宽追加协议入站或绑定/解绑已有节点")
         print("  3) 测速某个家宽出口")
+        print("  4) 修改/替换某个家宽出口地址 (保留现有端口与节点)")
         print("  0) 返回主菜单")
         print("========================================")
-        choice = input("请选择 [0-3]: ").strip()
+        choice = input("请选择 [0-4]: ").strip()
 
         if choice == "0":
             return
@@ -2055,7 +3118,7 @@ def cmd_home_manage():
                 continue
             _, hp = hps[int(sel) - 1]
             info(f"正在测速 {hp['name']} ({hp['server']}:{hp['port']})...")
-            res = probe_socks5(hp["server"], hp["port"], hp.get("username", ""), hp.get("password", ""))
+            res = probe_home_spec(hp)
             if res.get("ok"):
                 success(
                     f"TCP延迟={res['tcp_ms']:.1f}ms | 出口={res['ip_info']} | "
@@ -2063,6 +3126,28 @@ def cmd_home_manage():
                 )
             else:
                 error(f"测速失败: {res.get('error')}")
+        elif choice == "4":
+            sel = input(f"请输入要更换出口的家宽编号 [1-{len(hps)}]: ").strip()
+            if not sel.isdigit() or not (1 <= int(sel) <= len(hps)):
+                error("编号无效")
+                continue
+            hid, hp = hps[int(sel) - 1]
+            info(f"当前家宽 [{hp['name']}] 出口: {hp['server']}:{hp['port']}")
+            spec = _prompt_home_endpoint()
+            if not spec:
+                continue
+            if not _probe_and_confirm_home(spec):
+                continue
+            new_state = copy.deepcopy(state)
+            target_hp = new_state["home_proxies"][hid]
+            target_hp["outbound_type"] = spec["outbound_type"]
+            target_hp["server"] = spec["server"]
+            target_hp["port"] = int(spec["port"])
+            target_hp["method"] = spec.get("method", "")
+            target_hp["username"] = spec.get("username", "")
+            target_hp["password"] = spec.get("password", "")
+            if apply_state(new_state):
+                success(f"已更新家宽 [{hp['name']}] 出口为 {spec['server']}:{spec['port']} 并重新生效（原有节点/端口保持不变）！")
         else:
             error("无效选项")
 
@@ -2117,10 +3202,20 @@ def cmd_view_extra():
             print(f"  [{hp['name']}] 出口: {hp['server']}:{hp['port']}")
             print_home_node_links(hp, state.get("server_ip") or detect_server_ip())
 
+    dgrp = state.get("direct_group", {})
+    if dgrp.get("dedicated_inbounds"):
+        print("")
+        info(f"--- {dgrp.get('name', '原生直连')}专用节点 (扩展管理) ---")
+        print_home_node_links(dgrp, state.get("server_ip") or detect_server_ip())
+
     warp_rules = state.get("warp_rules", {})
     if warp_rules:
         summary = ", ".join(f"{k}:{v}" for k, v in warp_rules.items())
         info(f"当前 WARP 分流节点: {summary}")
+
+    quota_line = format_quota_brief(state)
+    if quota_line:
+        info(quota_line)
 
     print_export_urls(urls)
 
@@ -2131,6 +3226,9 @@ def cmd_status():
     print("=== 节点与出口状态 ===")
     for it in items:
         print(f"  {it['tag']} ({it['type']}:{it['port']}) -> {it['status']}")
+    quota_line = format_quota_brief(state)
+    if quota_line:
+        print(quota_line)
     urls = export_all(state)
     print(f"CLASH_URL={urls['clash_url']}")
     print(f"SUB_URL={urls['sub_url']}")
@@ -2157,10 +3255,579 @@ def cmd_warp_fix():
 
 
 SUB_PATH_RE = re.compile(r"^/sb-sub/([0-9a-f]{32})/(clash\.yaml|sub\.txt|home-sub\.txt)$")
+QUOTA_MODES = ("both", "tx", "rx", "max")
+QUOTA_UNITS = ("gib", "gb")
+QUOTA_SAVE_INTERVAL = 30
+QUOTA_CHECKPOINT_INTERVAL = 300
+
+
+class TrafficLock:
+    def __enter__(self):
+        os.makedirs(SINGBOX_DIR, exist_ok=True)
+        self.fp = open(TRAFFIC_LOCK_FILE, "w", encoding="utf-8")
+        fcntl.flock(self.fp.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            fcntl.flock(self.fp.fileno(), fcntl.LOCK_UN)
+        finally:
+            self.fp.close()
+
+
+def _unit_bytes(unit):
+    return 1000 ** 3 if str(unit or "gib").lower() == "gb" else 1024 ** 3
+
+
+def _format_bytes(num_bytes, unit="gib"):
+    val = float(max(0, int(num_bytes)))
+    base = 1000.0 if str(unit or "gib").lower() == "gb" else 1024.0
+    suffixes = ("B", "KB", "MB", "GB", "TB") if base == 1000.0 else ("B", "KiB", "MiB", "GiB", "TiB")
+    idx = 0
+    while val >= base and idx < len(suffixes) - 1:
+        val /= base
+        idx += 1
+    if idx == 0:
+        return f"{int(val)} {suffixes[idx]}"
+    return f"{val:.2f} {suffixes[idx]}"
+
+
+def _default_quota_cfg():
+    return {
+        "enabled": False,
+        "total_gb": 0.0,
+        "unit": "gib",
+        "mode": "both",
+        "iface": "",
+        "reset_day": 0,
+        "expire_ts": 0,
+        "enforce": False,
+    }
+
+
+def get_quota_cfg(state=None):
+    if state is None:
+        state = read_json(STATE_FILE, {}) if os.path.exists(STATE_FILE) else {}
+    raw = (state or {}).get("quota")
+    cfg = _default_quota_cfg()
+    if isinstance(raw, dict):
+        cfg["enabled"] = bool(raw.get("enabled", False))
+        try:
+            cfg["total_gb"] = max(0.0, float(raw.get("total_gb") or 0.0))
+        except (TypeError, ValueError):
+            cfg["total_gb"] = 0.0
+        unit = str(raw.get("unit") or "gib").lower()
+        cfg["unit"] = unit if unit in QUOTA_UNITS else "gib"
+        mode = str(raw.get("mode") or "both").lower()
+        cfg["mode"] = mode if mode in QUOTA_MODES else "both"
+        cfg["iface"] = str(raw.get("iface") or "").strip()
+        try:
+            rday = int(raw.get("reset_day") or 0)
+        except (TypeError, ValueError):
+            rday = 0
+        cfg["reset_day"] = rday if 1 <= rday <= 28 else 0
+        try:
+            cfg["expire_ts"] = max(0, int(raw.get("expire_ts") or 0))
+        except (TypeError, ValueError):
+            cfg["expire_ts"] = 0
+        cfg["enforce"] = bool(raw.get("enforce", False))
+    return cfg
+
+
+def parse_expire_ts(raw):
+    text = str(raw or "").strip()
+    if not text or text in ("0", "none", "off", "-"):
+        return 0
+    if text.isdigit():
+        return int(text)
+    for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
+        try:
+            dt = datetime.datetime.strptime(text, fmt)
+            if fmt == "%Y-%m-%d":
+                dt = dt.replace(hour=23, minute=59, second=59)
+            return int(dt.replace(tzinfo=datetime.timezone.utc).timestamp())
+        except ValueError:
+            pass
+    raise ValueError(f"无效到期时间格式: {text} (支持 YYYY-MM-DD、YYYY-MM-DD HH:MM:SS 或 Unix 时间戳)")
+
+
+def compute_cycle_key(reset_day, now_ts=None):
+    if not reset_day or not (1 <= int(reset_day) <= 28):
+        return ""
+    rday = int(reset_day)
+    dt = datetime.datetime.fromtimestamp(time.time() if now_ts is None else now_ts, tz=datetime.timezone.utc)
+    if dt.day >= rday:
+        y, m = dt.year, dt.month
+    else:
+        if dt.month == 1:
+            y, m = dt.year - 1, 12
+        else:
+            y, m = dt.year, dt.month - 1
+    return f"{y:04d}-{m:02d}-{rday:02d}"
+
+
+def read_net_dev_bytes(iface=None):
+    target = (iface or "").strip() or _detect_default_iface()
+    if not os.path.exists("/proc/net/dev"):
+        return target, 0, 0
+    candidates = {}
+    with open("/proc/net/dev", "r", encoding="utf-8") as f:
+        for line in f.readlines()[2:]:
+            if ":" not in line:
+                continue
+            name, rest = line.split(":", 1)
+            name = name.strip()
+            cols = rest.split()
+            if len(cols) >= 9 and cols[0].isdigit() and cols[8].isdigit():
+                candidates[name] = (int(cols[0]), int(cols[8]))
+    if target and target in candidates:
+        rx, tx = candidates[target]
+        return target, rx, tx
+    for name, vals in candidates.items():
+        if name != "lo":
+            return name, vals[0], vals[1]
+    return target or "", 0, 0
+
+
+def _split_initial_bytes(used_bytes, mode):
+    b = max(0, int(used_bytes))
+    if mode == "tx":
+        return 0, b
+    if mode == "rx" or mode == "max":
+        return b, 0
+    half = b // 2
+    return half, b - half
+
+
+def _compute_quota_report(cfg, tstate):
+    acc_rx = max(0, int(tstate.get("acc_rx") or 0))
+    acc_tx = max(0, int(tstate.get("acc_tx") or 0))
+    mode = cfg.get("mode", "both")
+    if mode == "tx":
+        upload, download = acc_tx, 0
+    elif mode == "rx":
+        upload, download = 0, acc_rx
+    elif mode == "max":
+        upload, download = 0, max(acc_rx, acc_tx)
+    else:
+        upload, download = acc_tx, acc_rx
+    used = upload + download
+    total = int(round(float(cfg.get("total_gb") or 0.0) * _unit_bytes(cfg.get("unit", "gib"))))
+    expire_ts = int(cfg.get("expire_ts") or 0)
+    parts = [f"upload={upload}", f"download={download}", f"total={total}"]
+    if expire_ts > 0:
+        parts.append(f"expire={expire_ts}")
+    header = "; ".join(parts)
+    return {
+        "iface": tstate.get("iface", ""),
+        "acc_rx": acc_rx,
+        "acc_tx": acc_tx,
+        "upload": upload,
+        "download": download,
+        "used": used,
+        "total": total,
+        "remaining": max(0, total - used),
+        "exceeded": total > 0 and used >= total,
+        "cycle_key": tstate.get("cycle_key", ""),
+        "expire_ts": expire_ts,
+        "header": header,
+        "updated_at": int(tstate.get("updated_at") or 0),
+        "quota_exceeded_stopped": bool(tstate.get("quota_exceeded_stopped", False)),
+    }
+
+
+def _control_singbox_service(action):
+    if not shutil.which("systemctl") or os.geteuid() != 0:
+        return False
+    r = subprocess.run(["systemctl", action, "sing-box"], capture_output=True, text=True, timeout=20)
+    return r.returncode == 0
+
+
+def sync_traffic(cfg=None, save=True, force_save=False, enforce_check=True, now_ts=None):
+    if cfg is None:
+        cfg = get_quota_cfg()
+    if not cfg.get("enabled"):
+        return None
+    ts = int(time.time() if now_ts is None else now_ts)
+    with TrafficLock():
+        iface, cur_rx, cur_tx = read_net_dev_bytes(cfg.get("iface"))
+        tstate = read_json(TRAFFIC_FILE, None) if os.path.exists(TRAFFIC_FILE) else None
+        cycle_key = compute_cycle_key(cfg.get("reset_day", 0), now_ts=ts)
+        dirty = False
+        restarted_on_rollover = False
+
+        if not isinstance(tstate, dict) or not tstate:
+            tstate = {
+                "iface": iface,
+                "cycle_key": cycle_key,
+                "acc_rx": 0,
+                "acc_tx": 0,
+                "last_rx": cur_rx,
+                "last_tx": cur_tx,
+                "updated_at": ts,
+                "quota_exceeded_stopped": False,
+            }
+            dirty = True
+        else:
+            prev_cycle = str(tstate.get("cycle_key") or "")
+            if cycle_key and prev_cycle != cycle_key:
+                was_stopped = bool(tstate.get("quota_exceeded_stopped", False))
+                tstate["cycle_key"] = cycle_key
+                tstate["iface"] = iface
+                tstate["acc_rx"] = 0
+                tstate["acc_tx"] = 0
+                tstate["last_rx"] = cur_rx
+                tstate["last_tx"] = cur_tx
+                tstate["updated_at"] = ts
+                tstate["quota_exceeded_stopped"] = False
+                dirty = True
+                if was_stopped and enforce_check:
+                    restarted_on_rollover = True
+            else:
+                prev_iface = str(tstate.get("iface") or "")
+                last_rx = int(tstate.get("last_rx") or 0)
+                last_tx = int(tstate.get("last_tx") or 0)
+                if prev_iface and iface and prev_iface != iface:
+                    # Interface name changed; start sampling new interface without losing accumulated bytes
+                    delta_rx = 0
+                    delta_tx = 0
+                    tstate["iface"] = iface
+                    dirty = True
+                else:
+                    delta_rx = cur_rx if cur_rx < last_rx else (cur_rx - last_rx)
+                    delta_tx = cur_tx if cur_tx < last_tx else (cur_tx - last_tx)
+                    if not prev_iface and iface:
+                        tstate["iface"] = iface
+                        dirty = True
+                tstate["acc_rx"] = max(0, int(tstate.get("acc_rx") or 0)) + delta_rx
+                tstate["acc_tx"] = max(0, int(tstate.get("acc_tx") or 0)) + delta_tx
+                tstate["last_rx"] = cur_rx
+                tstate["last_tx"] = cur_tx
+                prev_updated = int(tstate.get("updated_at") or 0)
+                if force_save or (delta_rx + delta_tx) >= 1024 * 1024 or (ts - prev_updated) >= QUOTA_SAVE_INTERVAL:
+                    tstate["updated_at"] = ts
+                    dirty = True
+
+        report = _compute_quota_report(cfg, tstate)
+
+        if enforce_check:
+            if restarted_on_rollover:
+                _control_singbox_service("start")
+            if cfg.get("enforce") and report["exceeded"]:
+                if not tstate.get("quota_exceeded_stopped"):
+                    if _control_singbox_service("stop"):
+                        tstate["quota_exceeded_stopped"] = True
+                        report["quota_exceeded_stopped"] = True
+                        dirty = True
+            elif tstate.get("quota_exceeded_stopped") and not report["exceeded"]:
+                if _control_singbox_service("start"):
+                    tstate["quota_exceeded_stopped"] = False
+                    report["quota_exceeded_stopped"] = False
+                    dirty = True
+
+        if save and (dirty or force_save):
+            atomic_write_json(TRAFFIC_FILE, tstate, mode=0o600)
+
+        return report
+
+
+def reset_traffic_state(cfg, used_gb=0.0, include_current=False, now_ts=None):
+    ts = int(time.time() if now_ts is None else now_ts)
+    with TrafficLock():
+        old = read_json(TRAFFIC_FILE, {}) if os.path.exists(TRAFFIC_FILE) else {}
+        was_stopped = bool((old or {}).get("quota_exceeded_stopped", False))
+        iface, cur_rx, cur_tx = read_net_dev_bytes(cfg.get("iface"))
+        if include_current:
+            acc_rx, acc_tx = cur_rx, cur_tx
+        else:
+            used_bytes = int(round(max(0.0, float(used_gb or 0.0)) * _unit_bytes(cfg.get("unit", "gib"))))
+            acc_rx, acc_tx = _split_initial_bytes(used_bytes, cfg.get("mode", "both"))
+        tstate = {
+            "iface": iface,
+            "cycle_key": compute_cycle_key(cfg.get("reset_day", 0), now_ts=ts),
+            "acc_rx": acc_rx,
+            "acc_tx": acc_tx,
+            "last_rx": cur_rx,
+            "last_tx": cur_tx,
+            "updated_at": ts,
+            "quota_exceeded_stopped": False,
+        }
+        atomic_write_json(TRAFFIC_FILE, tstate, mode=0o600)
+        report = _compute_quota_report(cfg, tstate)
+        if was_stopped and not report["exceeded"]:
+            _control_singbox_service("start")
+        return report
+
+
+def format_quota_brief(state=None):
+    cfg = get_quota_cfg(state)
+    if not cfg.get("enabled"):
+        return ""
+    report = sync_traffic(cfg=cfg, save=True, enforce_check=False)
+    if not report:
+        return ""
+    unit = cfg.get("unit", "gib")
+    used_s = _format_bytes(report["used"], unit)
+    total_s = _format_bytes(report["total"], unit)
+    pct = (report["used"] * 100.0 / report["total"]) if report["total"] > 0 else 0.0
+    en_s = "硬限制(超额停服)" if cfg.get("enforce") else "仅统计显示"
+    return f"流量额度: {used_s} / {total_s} ({pct:.2f}%) | 计费={cfg['mode']} | {en_s}"
+
+
+def print_quota_status():
+    state = read_json(STATE_FILE, {}) if os.path.exists(STATE_FILE) else {}
+    cfg = get_quota_cfg(state)
+    print("\n=== 订阅流量额度与统计状态 ===")
+    if not cfg.get("enabled"):
+        print("  状态       : 未启用（默认关闭）")
+        print("  启用示例   : sb ext quota enable --total-gb 500")
+        return
+    report = sync_traffic(cfg=cfg, save=True, enforce_check=False)
+    unit = cfg.get("unit", "gib")
+    pct = (report["used"] * 100.0 / report["total"]) if report["total"] > 0 else 0.0
+    expire_s = "未设置"
+    if cfg.get("expire_ts"):
+        expire_s = datetime.datetime.fromtimestamp(cfg["expire_ts"], tz=datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    rday_s = f"每月 {cfg['reset_day']} 日 (当前周期 {report['cycle_key']})" if cfg.get("reset_day") else "不自动清零"
+    mode_desc = {
+        "both": "both (双向 RX+TX，与多数 VPS 一致)",
+        "tx": "tx (仅出站上传)",
+        "rx": "rx (仅入站下载)",
+        "max": "max (取 RX/TX 较大值)",
+    }.get(cfg["mode"], cfg["mode"])
+    unit_desc = "GiB (1024^3，Clash Verge 显示为 GB)" if unit == "gib" else "GB (1000^3，十进制)"
+    print(f"  状态       : 已启用{' [已超额停服]' if report['quota_exceeded_stopped'] else ''}")
+    print(f"  监控网卡   : {report['iface'] or '未检测到'}")
+    print(f"  计费口径   : {mode_desc}")
+    print(f"  单位口径   : {unit_desc}")
+    print(f"  原始累计   : RX={_format_bytes(report['acc_rx'], unit)} | TX={_format_bytes(report['acc_tx'], unit)}")
+    print(f"  已用/总额  : {_format_bytes(report['used'], unit)} / {_format_bytes(report['total'], unit)} ({pct:.2f}%)")
+    print(f"  剩余额度   : {_format_bytes(report['remaining'], unit)}")
+    print(f"  重置周期   : {rday_s}")
+    print(f"  到期时间   : {expire_s}")
+    print(f"  超额策略   : {'停用 sing-box（保留 SSH 与订阅页）' if cfg['enforce'] else '仅在 Clash 显示统计，不停服'}")
+    print(f"  响应头预览 : Subscription-Userinfo: {report['header']}")
+    if state.get("web_mode") != "builtin":
+        warn("当前非 builtin 订阅 HTTP 服务，Subscription-Userinfo 响应头仅在 sb-sub-http 下自动下发。")
+
+
+def _save_quota_cfg(cfg):
+    with StateLock():
+        state = bootstrap_state() if os.path.exists(STATE_FILE) else {"version": 1}
+        state["quota"] = cfg
+        atomic_write_json(STATE_FILE, state, mode=0o600)
+
+
+def _disable_quota():
+    cfg = get_quota_cfg()
+    cfg["enabled"] = False
+    cfg["enforce"] = False
+    _save_quota_cfg(cfg)
+    if os.path.exists(TRAFFIC_FILE):
+        with TrafficLock():
+            tstate = read_json(TRAFFIC_FILE, {})
+            if isinstance(tstate, dict) and tstate.get("quota_exceeded_stopped"):
+                if _control_singbox_service("start"):
+                    tstate["quota_exceeded_stopped"] = False
+                    atomic_write_json(TRAFFIC_FILE, tstate, mode=0o600)
+
+
+def cmd_quota_menu():
+    while True:
+        print_quota_status()
+        print("\n  [1] 启用 / 修改月流量额度 (仅统计显示)")
+        print("  [2] 手动校准已用流量 (对齐面板)")
+        print("  [3] 清零当前已用流量")
+        print("  [4] 切换计费口径 (both / tx / rx / max)")
+        print("  [5] 切换超额硬限制 (仅显示 / 超额停服)")
+        print("  [6] 设置每月重置日 / 到期日期")
+        print("  [7] 关闭流量统计与额度")
+        print("  [0] 返回上级菜单")
+        ch = input("  请选择 [0-7]: ").strip()
+        if ch == "0":
+            return
+        cfg = get_quota_cfg()
+        if ch == "1":
+            raw_gb = input(f"  请输入总额度 GB (当前 {cfg['total_gb']:g}，如 500): ").strip()
+            try:
+                val = float(raw_gb)
+                if val <= 0:
+                    raise ValueError
+            except ValueError:
+                error("请输入大于 0 的数字")
+                continue
+            was_enabled = cfg["enabled"]
+            cfg["enabled"] = True
+            cfg["total_gb"] = val
+            _save_quota_cfg(cfg)
+            if not was_enabled or not os.path.exists(TRAFFIC_FILE):
+                inc = input("  是否计入当前网卡已累计流量? (y/N): ").strip().lower() == "y"
+                reset_traffic_state(cfg, used_gb=0.0, include_current=inc)
+            else:
+                sync_traffic(cfg=cfg, save=True, force_save=True, enforce_check=False)
+            success(f"已启用额度统计: {val:g} {cfg['unit'].upper()} (刷新 Clash 订阅即可看到)")
+        elif ch == "2":
+            if not cfg["enabled"]:
+                warn("请先启用流量统计。")
+                continue
+            raw_u = input("  请输入当前面板已用流量 GB (如 12.5): ").strip()
+            try:
+                val = max(0.0, float(raw_u))
+            except ValueError:
+                error("请输入有效的非负数字")
+                continue
+            reset_traffic_state(cfg, used_gb=val, include_current=False)
+            success(f"已将当前已用流量校准为 {val:g} {cfg['unit'].upper()}")
+        elif ch == "3":
+            if not cfg["enabled"]:
+                warn("请先启用流量统计。")
+                continue
+            ok = input("  确认将已用流量清零? (y/N): ").strip().lower()
+            if ok == "y":
+                reset_traffic_state(cfg, used_gb=0.0, include_current=False)
+                success("已清零当前已用流量。")
+        elif ch == "4":
+            print("  可选口径: both(双向 RX+TX) / tx(仅出站) / rx(仅入站) / max(较大值)")
+            m = input(f"  请输入口径 (当前 {cfg['mode']}): ").strip().lower()
+            if m not in QUOTA_MODES:
+                error("无效口径")
+                continue
+            cfg["mode"] = m
+            _save_quota_cfg(cfg)
+            if cfg["enabled"]:
+                sync_traffic(cfg=cfg, save=True, force_save=True, enforce_check=False)
+            success(f"计费口径已更新为 {m}")
+        elif ch == "5":
+            cfg["enforce"] = not cfg["enforce"]
+            _save_quota_cfg(cfg)
+            success(f"超额策略已切换为: {'停用 sing-box' if cfg['enforce'] else '仅统计显示'}")
+        elif ch == "6":
+            r_raw = input(f"  每月重置日 1-28 (0 为不重置，当前 {cfg['reset_day']}，回车跳过): ").strip()
+            e_raw = input("  到期日期 YYYY-MM-DD (0 为清除，回车跳过): ").strip()
+            try:
+                if r_raw != "":
+                    rv = int(r_raw)
+                    if not (0 <= rv <= 28):
+                        raise ValueError("重置日需在 0-28 之间")
+                    cfg["reset_day"] = rv
+                if e_raw != "":
+                    cfg["expire_ts"] = parse_expire_ts(e_raw)
+            except ValueError as e:
+                error(str(e))
+                continue
+            _save_quota_cfg(cfg)
+            if cfg["enabled"]:
+                sync_traffic(cfg=cfg, save=True, force_save=True, enforce_check=False)
+            success("周期与到期设置已更新。")
+        elif ch == "7":
+            _disable_quota()
+            success("已关闭流量统计与 Subscription-Userinfo 响应头（默认状态）。")
+        else:
+            error("无效选项")
+
+
+def cmd_quota(argv):
+    if not argv:
+        print_quota_status()
+        return
+    sub = argv[0]
+    rest = argv[1:]
+    if sub == "status":
+        print_quota_status()
+    elif sub == "menu":
+        cmd_quota_menu()
+    elif sub == "disable":
+        _disable_quota()
+        success("已关闭流量统计与额度响应头。")
+    elif sub == "sync":
+        cfg = get_quota_cfg()
+        if not cfg.get("enabled"):
+            info("流量统计当前未启用，跳过同步。")
+            return
+        sync_traffic(cfg=cfg, save=True, force_save=True, enforce_check=True)
+        print_quota_status()
+    elif sub == "reset":
+        p = argparse.ArgumentParser(prog="sb ext quota reset")
+        p.add_argument("--used-gb", type=float, default=0.0)
+        p.add_argument("--include-current", action="store_true")
+        a = p.parse_args(rest)
+        cfg = get_quota_cfg()
+        if not cfg.get("enabled"):
+            error("请先启用流量统计 (sb ext quota enable --total-gb 500)")
+            sys.exit(1)
+        reset_traffic_state(cfg, used_gb=a.used_gb, include_current=a.include_current)
+        success("已重置流量计数。")
+        print_quota_status()
+    elif sub in ("enable", "set"):
+        p = argparse.ArgumentParser(prog=f"sb ext quota {sub}")
+        p.add_argument("--total-gb", type=float, default=None)
+        p.add_argument("--mode", choices=list(QUOTA_MODES), default=None)
+        p.add_argument("--unit", choices=list(QUOTA_UNITS), default=None)
+        p.add_argument("--iface", default=None)
+        p.add_argument("--used-gb", type=float, default=None)
+        p.add_argument("--include-current", action="store_true")
+        p.add_argument("--reset-day", type=int, default=None)
+        p.add_argument("--expire", default=None)
+        eg = p.add_mutually_exclusive_group()
+        eg.add_argument("--enforce", action="store_true", default=None)
+        eg.add_argument("--no-enforce", action="store_true", default=None)
+        a = p.parse_args(rest)
+        cfg = get_quota_cfg()
+        if sub == "enable":
+            if a.total_gb is None or a.total_gb <= 0:
+                if cfg["total_gb"] <= 0:
+                    error("enable 必须提供大于 0 的 --total-gb (例如 --total-gb 500)")
+                    sys.exit(1)
+            else:
+                cfg["total_gb"] = float(a.total_gb)
+            cfg["enabled"] = True
+        else:
+            if a.total_gb is not None:
+                if a.total_gb <= 0:
+                    error("--total-gb 必须大于 0")
+                    sys.exit(1)
+                cfg["total_gb"] = float(a.total_gb)
+        if a.mode is not None:
+            cfg["mode"] = a.mode
+        if a.unit is not None:
+            cfg["unit"] = a.unit
+        if a.iface is not None:
+            cfg["iface"] = a.iface.strip()
+        if a.reset_day is not None:
+            if not (0 <= a.reset_day <= 28):
+                error("--reset-day 必须在 0-28 之间")
+                sys.exit(1)
+            cfg["reset_day"] = a.reset_day
+        if a.expire is not None:
+            try:
+                cfg["expire_ts"] = parse_expire_ts(a.expire)
+            except ValueError as e:
+                error(str(e))
+                sys.exit(1)
+        if a.enforce:
+            cfg["enforce"] = True
+        elif a.no_enforce:
+            cfg["enforce"] = False
+        _save_quota_cfg(cfg)
+        if cfg["enabled"]:
+            if a.include_current:
+                reset_traffic_state(cfg, used_gb=0.0, include_current=True)
+            elif a.used_gb is not None:
+                reset_traffic_state(cfg, used_gb=a.used_gb, include_current=False)
+            elif not os.path.exists(TRAFFIC_FILE):
+                reset_traffic_state(cfg, used_gb=0.0, include_current=False)
+            else:
+                sync_traffic(cfg=cfg, save=True, force_save=True, enforce_check=True)
+        success("流量额度配置已保存。")
+        print_quota_status()
+    else:
+        error(f"未知 quota 子命令: {sub} (支持: status|enable|disable|set|reset|sync|menu)")
+        sys.exit(1)
 
 
 def cmd_serve_http(root_dir, port):
     root_abs = os.path.abspath(root_dir)
+    stop_event = threading.Event()
 
     class SubHandler(BaseHTTPRequestHandler):
         def _handle(self, send_body=True):
@@ -2176,11 +3843,22 @@ def cmd_serve_http(root_dir, port):
                 return
             with open(fpath, "rb") as f:
                 data = f.read()
+            quota_header = None
+            try:
+                qcfg = get_quota_cfg()
+                if qcfg.get("enabled"):
+                    report = sync_traffic(cfg=qcfg, save=True, enforce_check=False)
+                    if report and report.get("header"):
+                        quota_header = report["header"]
+            except Exception:
+                quota_header = None
             ctype = "text/yaml; charset=utf-8" if fname == "clash.yaml" else "text/plain; charset=utf-8"
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
+            if quota_header:
+                self.send_header("Subscription-Userinfo", quota_header)
             if fname == "clash.yaml":
                 self.send_header("Content-Disposition", 'inline; filename="clash.yaml"')
             self.end_headers()
@@ -2196,12 +3874,42 @@ def cmd_serve_http(root_dir, port):
         def log_message(self, format, *args):
             pass
 
+    def _checkpoint_loop():
+        while not stop_event.wait(QUOTA_CHECKPOINT_INTERVAL):
+            try:
+                qcfg = get_quota_cfg()
+                if qcfg.get("enabled"):
+                    sync_traffic(cfg=qcfg, save=True, force_save=True, enforce_check=True)
+            except Exception:
+                pass
+
     server = ThreadingHTTPServer(("0.0.0.0", int(port)), SubHandler)
+
+    def _on_signal(signum, frame):
+        if not stop_event.is_set():
+            stop_event.set()
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _on_signal)
+        except Exception:
+            pass
+
+    ckpt_thread = threading.Thread(target=_checkpoint_loop, daemon=True)
+    ckpt_thread.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        stop_event.set()
+        try:
+            qcfg = get_quota_cfg()
+            if qcfg.get("enabled"):
+                sync_traffic(cfg=qcfg, save=True, force_save=True, enforce_check=False)
+        except Exception:
+            pass
         server.server_close()
 
 
@@ -2280,7 +3988,7 @@ def ensure_main_four_inbounds(state, start_port=10112):
             entry["shortId"] = sids[0] if sids else ""
         elif itype == "hysteria2":
             entry["up"] = "100"
-            entry["down"] = "100"
+            entry["down"] = "300"
         meta[clean_ib["tag"]] = entry
 
     atomic_write_json(CONFIG_FILE, cfg, mode=0o600)
@@ -2322,13 +4030,14 @@ def cmd_quick_setup(args):
 
     newly_opened_inbounds = []
     if args.home:
-        parsed = parse_socks_uri(args.home)
-        if not parsed:
-            error(f"无效的家宽 SOCKS5 地址: {args.home}")
+        spec = parse_home_uri(args.home)
+        if not spec:
+            error(f"无效的家宽/中转出口地址 (仅支持 socks5:// / socks:// / ss://): {args.home}")
             sys.exit(1)
-        h_srv, h_port, h_user, h_pw = parsed
-        info(f"正在检测家宽出口连通性 ({h_srv}:{h_port})...")
-        hp_probe = probe_socks5(h_srv, h_port, h_user, h_pw)
+        h_srv, h_port = spec["server"], spec["port"]
+        h_type = spec["outbound_type"]
+        info(f"正在检测家宽/中转出口连通性 ({h_type} -> {h_srv}:{h_port})...")
+        hp_probe = probe_home_spec(spec)
         if hp_probe.get("ok"):
             success(
                 f"家宽连通正常！TCP延迟={hp_probe['tcp_ms']:.1f}ms | 出口={hp_probe['ip_info']} | "
@@ -2340,7 +4049,14 @@ def cmd_quick_setup(args):
         existing_hps = new_state.setdefault("home_proxies", {})
         dup_id = None
         for hid, hp in existing_hps.items():
-            if hp.get("server") == h_srv and int(hp.get("port", 0)) == h_port and hp.get("username", "") == h_user:
+            hp_type = hp.get("outbound_type") or ("shadowsocks" if hp.get("method") else "socks")
+            if (
+                hp_type == h_type
+                and hp.get("server") == h_srv
+                and int(hp.get("port", 0)) == h_port
+                and hp.get("username", "") == spec.get("username", "")
+                and hp.get("method", "") == spec.get("method", "")
+            ):
                 dup_id = hid
                 break
         if dup_id:
@@ -2361,18 +4077,62 @@ def cmd_quick_setup(args):
                 "tag": ob_tag,
                 "name": label,
                 "group_name": label,
+                "outbound_type": h_type,
                 "server": h_srv,
                 "port": h_port,
-                "username": h_user,
-                "password": h_pw,
+                "method": spec.get("method", ""),
+                "username": spec.get("username", ""),
+                "password": spec.get("password", ""),
                 "attached_inbounds": [],
                 "dedicated_inbounds": ded_ibs,
             }
             success(f"已追加家宽出口 [{label}] ({h_srv}:{h_port})，专用端口: {', '.join(str(p) for p in ports)}")
 
+    if getattr(args, "with_direct", False):
+        d_name = getattr(args, "direct_name", "原生直连") or "原生直连"
+        existing_d = new_state.get("direct_group", {})
+        if existing_d.get("dedicated_inbounds"):
+            info(f"原生直连组 [{existing_d.get('name', d_name)}] 已存在，跳过重复创建。")
+        else:
+            d_ports = suggest_free_ports(new_state, 4, start_from=max(int(args.start_port) + 8, 10120))
+            d_ibs, d_files = generate_dedicated_inbounds(new_state, "direct", "Direct", ["1", "2", "3", "4"], d_ports)
+            created_files.extend(d_files)
+            newly_opened_inbounds.extend(d_ibs)
+            new_state["direct_group"] = {"name": d_name, "dedicated_inbounds": d_ibs}
+            success(f"已创建原生直连组 [{d_name}]，专用端口: {', '.join(str(p) for p in d_ports)}")
+
+    if not getattr(args, "no_boost", False):
+        apply_network_boost(restart_singbox=False, state_override=new_state)
+
+    quota_gb = float(getattr(args, "quota_gb", 0.0) or 0.0)
+    if quota_gb > 0:
+        q_rday = int(getattr(args, "quota_reset_day", 0) or 0)
+        if not (0 <= q_rday <= 28):
+            error("--quota-reset-day 必须在 0-28 之间")
+            sys.exit(1)
+        try:
+            q_expire = parse_expire_ts(getattr(args, "quota_expire", ""))
+        except ValueError as e:
+            error(str(e))
+            sys.exit(1)
+        new_state["quota"] = {
+            "enabled": True,
+            "total_gb": quota_gb,
+            "unit": getattr(args, "quota_unit", "gib") or "gib",
+            "mode": getattr(args, "quota_mode", "both") or "both",
+            "iface": "",
+            "reset_day": q_rday,
+            "expire_ts": q_expire,
+            "enforce": bool(getattr(args, "quota_enforce", False)),
+        }
+
     if not apply_state(new_state, new_files=created_files):
         error("quick-setup 应用配置失败")
         sys.exit(1)
+
+    if quota_gb > 0:
+        reset_traffic_state(new_state["quota"], used_gb=0.0, include_current=False)
+        info(f"已启用订阅流量额度统计: {quota_gb:g} {new_state['quota']['unit'].upper()} (口径: {new_state['quota']['mode']})")
 
     if newly_opened_inbounds:
         open_firewall_ports(newly_opened_inbounds)
@@ -2396,13 +4156,330 @@ def cmd_quick_setup(args):
                 if res.get("ok"):
                     success(f"家宽本地 SOCKS5({ib['listen_port']}) 实测: 出口={res['ip_info']} | Google={res['google_country']}")
                 break
+    for ib in new_state.get("direct_group", {}).get("dedicated_inbounds", []):
+        if ib.get("type") == "socks" and ib.get("users"):
+            u = ib["users"][0]["username"]
+            pw = ib["users"][0]["password"]
+            res = probe_socks5("127.0.0.1", ib["listen_port"], u, pw)
+            if res.get("ok"):
+                success(f"原生直连本地 SOCKS5({ib['listen_port']}) 实测: 出口={res['ip_info']} | Google={res['google_country']}")
+            break
 
+    print_export_urls(urls)
+
+
+SYSCTL_BOOST_FILE = "/etc/sysctl.d/99-sb-netboost.conf"
+MODULES_BOOST_FILE = "/etc/modules-load.d/sb-netboost.conf"
+NIC_BOOST_SERVICE = "/etc/systemd/system/sb-netboost-nic.service"
+
+CEILING_INT_KEYS = {
+    "net.core.rmem_max",
+    "net.core.wmem_max",
+    "net.core.rmem_default",
+    "net.core.wmem_default",
+    "net.core.optmem_max",
+    "net.core.netdev_max_backlog",
+    "net.core.somaxconn",
+    "net.ipv4.tcp_max_syn_backlog",
+    "net.netfilter.nf_conntrack_max",
+    "net.core.netdev_budget",
+    "net.core.netdev_budget_usecs",
+}
+
+
+def _detect_mem_gb():
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return int(parts[1]) / (1024.0 * 1024.0)
+    except Exception:
+        pass
+    return 1.0
+
+
+def build_net_boost_params(high_mem):
+    params = [
+        ("net.core.default_qdisc", "fq"),
+        ("net.ipv4.tcp_congestion_control", "bbr"),
+        ("net.core.rmem_max", "33554432" if high_mem else "16777216"),
+        ("net.core.wmem_max", "33554432" if high_mem else "16777216"),
+        ("net.core.rmem_default", "1048576" if high_mem else "524288"),
+        ("net.core.wmem_default", "1048576" if high_mem else "524288"),
+        ("net.core.optmem_max", "2097152" if high_mem else "262144"),
+        ("net.ipv4.tcp_rmem", "4096 262144 33554432" if high_mem else "4096 131072 16777216"),
+        ("net.ipv4.tcp_wmem", "4096 131072 33554432" if high_mem else "4096 65536 16777216"),
+        ("net.ipv4.udp_rmem_min", "16384"),
+        ("net.ipv4.udp_wmem_min", "16384"),
+        ("net.core.netdev_max_backlog", "65536" if high_mem else "16384"),
+        ("net.core.somaxconn", "65535" if high_mem else "32768"),
+        ("net.ipv4.tcp_max_syn_backlog", "32768" if high_mem else "16384"),
+        ("net.ipv4.tcp_fastopen", "3"),
+        ("net.ipv4.tcp_slow_start_after_idle", "0"),
+        ("net.ipv4.tcp_mtu_probing", "1"),
+        ("net.ipv4.tcp_notsent_lowat", "16384"),
+        ("net.ipv4.tcp_tw_reuse", "1"),
+        ("net.ipv4.tcp_fin_timeout", "15"),
+        ("net.ipv4.tcp_keepalive_time", "600"),
+        ("net.ipv4.tcp_keepalive_intvl", "30"),
+        ("net.ipv4.tcp_keepalive_probes", "5"),
+        ("net.ipv4.tcp_window_scaling", "1"),
+        ("net.ipv4.tcp_sack", "1"),
+        ("net.ipv4.tcp_timestamps", "1"),
+        ("net.ipv4.ip_local_port_range", "10240 65535"),
+    ]
+    if high_mem:
+        for k, v in (
+            ("net.core.netdev_budget", "600"),
+            ("net.core.netdev_budget_usecs", "8000"),
+            ("net.netfilter.nf_conntrack_max", "1048576"),
+        ):
+            if os.path.exists("/proc/sys/" + k.replace(".", "/")):
+                params.append((k, v))
+    elif os.path.exists("/proc/sys/net/netfilter/nf_conntrack_max"):
+        params.append(("net.netfilter.nf_conntrack_max", "524288"))
+    return params
+
+
+def _read_sysctl(key):
+    r = subprocess.run(["sysctl", "-n", key], capture_output=True, text=True, timeout=5)
+    return " ".join(r.stdout.split()) if r.returncode == 0 else "N/A"
+
+
+def _detect_default_iface():
+    r = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True, timeout=5)
+    if r.returncode == 0:
+        m = re.search(r"\bdev\s+(\S+)", r.stdout)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _boost_inbound_list(inbounds):
+    changed = False
+    for ib in inbounds or []:
+        itype = ib.get("type", "")
+        if itype in ("vless", "shadowsocks", "socks", "trojan"):
+            if ib.get("tcp_fast_open") is not True:
+                ib["tcp_fast_open"] = True
+                changed = True
+        elif itype == "hysteria2":
+            if int(ib.get("up_mbps") or 0) < 500:
+                ib["up_mbps"] = 500
+                changed = True
+            if int(ib.get("down_mbps") or 0) < 1000:
+                ib["down_mbps"] = 1000
+                changed = True
+    return changed
+
+
+def apply_network_boost(restart_singbox=True, state_override=None):
+    mem_gb = _detect_mem_gb()
+    high_mem = mem_gb >= 8.0
+    profile_label = f"高配模式 {mem_gb:.1f}GB (32MB 缓冲 + 多队列保留 + UDP GRO)" if high_mem else f"标准模式 {mem_gb:.1f}GB (16MB 缓冲)"
+    info(f"正在启用 Linux 内核、网卡卸载与 sing-box 协议层网络加速 [{profile_label}]...")
+
+    summary_keys = [
+        "net.ipv4.tcp_congestion_control",
+        "net.core.default_qdisc",
+        "net.core.rmem_max",
+        "net.core.wmem_max",
+        "net.core.optmem_max",
+        "net.core.netdev_max_backlog",
+        "net.core.somaxconn",
+        "net.ipv4.tcp_fastopen",
+        "net.ipv4.tcp_slow_start_after_idle",
+        "net.ipv4.tcp_mtu_probing",
+        "net.ipv4.tcp_notsent_lowat",
+    ]
+    before_vals = {k: _read_sysctl(k) for k in summary_keys}
+
+    for mod in ("tcp_bbr", "sch_fq"):
+        subprocess.run(["modprobe", mod], capture_output=True, text=True, timeout=8)
+    try:
+        os.makedirs(os.path.dirname(MODULES_BOOST_FILE), exist_ok=True)
+        atomic_write_text(MODULES_BOOST_FILE, "tcp_bbr\nsch_fq\n", mode=0o644)
+    except Exception as e:
+        warn(f"写入开机模块列表失败: {e}")
+
+    accepted = []
+    skipped = []
+    for k, target_v in build_net_boost_params(high_mem):
+        v = target_v
+        cur = _read_sysctl(k)
+        if k in CEILING_INT_KEYS and cur != "N/A" and cur.isdigit() and v.isdigit():
+            if int(cur) > int(v):
+                v = cur
+        elif k in ("net.ipv4.tcp_rmem", "net.ipv4.tcp_wmem") and cur != "N/A":
+            cur_parts = cur.split()
+            tgt_parts = v.split()
+            if len(cur_parts) == 3 and len(tgt_parts) == 3:
+                try:
+                    if int(cur_parts[2]) > int(tgt_parts[2]):
+                        v = f"{tgt_parts[0]} {tgt_parts[1]} {cur_parts[2]}"
+                except ValueError:
+                    pass
+        r = subprocess.run(["sysctl", "-w", f"{k}={v}"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            accepted.append((k, v))
+        else:
+            skipped.append(k)
+
+    conf_lines = ["# Managed by sb_ext.py net-boost"] + [f"{k} = {v}" for k, v in accepted]
+    atomic_write_text(SYSCTL_BOOST_FILE, "\n".join(conf_lines) + "\n", mode=0o644)
+    subprocess.run(["sysctl", "-p", SYSCTL_BOOST_FILE], capture_output=True, text=True, timeout=10)
+
+    iface = _detect_default_iface()
+    qdisc_desc = "未检测到默认网卡"
+    if iface and shutil.which("tc"):
+        tq_pre = subprocess.run(["tc", "qdisc", "show", "dev", iface], capture_output=True, text=True, timeout=5)
+        tq_lines = [ln.strip() for ln in tq_pre.stdout.splitlines() if ln.strip()]
+        if any(ln.startswith("qdisc mq ") for ln in tq_lines):
+            for ln in tq_lines:
+                if ln.startswith("qdisc ") and " parent " in ln and not ln.startswith("qdisc fq "):
+                    m_par = re.search(r"\bparent\s+(\S+)", ln)
+                    if m_par:
+                        subprocess.run(
+                            ["tc", "qdisc", "replace", "dev", iface, "parent", m_par.group(1), "fq"],
+                            capture_output=True, text=True, timeout=5,
+                        )
+            tq_post = subprocess.run(["tc", "qdisc", "show", "dev", iface], capture_output=True, text=True, timeout=5)
+            post_lines = [ln.strip() for ln in tq_post.stdout.splitlines() if ln.strip()]
+            fq_cnt = sum(1 for ln in post_lines if ln.startswith("qdisc fq "))
+            root_ln = next((ln for ln in post_lines if ln.startswith("qdisc mq ")), "qdisc mq")
+            qdisc_desc = f"{root_ln} (保留多队列 + {fq_cnt}x fq)"
+        else:
+            subprocess.run(["tc", "qdisc", "replace", "dev", iface, "root", "fq"], capture_output=True, text=True, timeout=8)
+            tq_post = subprocess.run(["tc", "qdisc", "show", "dev", iface], capture_output=True, text=True, timeout=5)
+            qdisc_desc = tq_post.stdout.strip().splitlines()[0] if tq_post.stdout.strip() else "N/A"
+
+    ethtool_bin = shutil.which("ethtool")
+    gro_status = []
+    enabled_gro_flags = []
+    if iface and ethtool_bin:
+        for flag in ("rx-udp-gro-forwarding", "rx-gro-list"):
+            r = subprocess.run([ethtool_bin, "-K", iface, flag, "on"], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0:
+                enabled_gro_flags.append(flag)
+                gro_status.append(f"{flag}=on")
+            else:
+                gro_status.append(f"{flag}=skip")
+        if enabled_gro_flags and shutil.which("systemctl") and os.geteuid() == 0:
+            exec_lines = "".join(f"ExecStart=-{ethtool_bin} -K {iface} {flg} on\n" for flg in enabled_gro_flags)
+            nic_unit = (
+                "[Unit]\n"
+                f"Description=singbox-lite NIC UDP GRO offload ({iface})\n"
+                "After=network-online.target\n"
+                "Wants=network-online.target\n\n"
+                "[Service]\n"
+                "Type=oneshot\n"
+                "RemainAfterExit=yes\n"
+                f"{exec_lines}\n"
+                "[Install]\n"
+                "WantedBy=multi-user.target\n"
+            )
+            old_nic = open(NIC_BOOST_SERVICE, "r", encoding="utf-8").read() if os.path.exists(NIC_BOOST_SERVICE) else ""
+            if old_nic != nic_unit:
+                atomic_write_text(NIC_BOOST_SERVICE, nic_unit, mode=0o644)
+                subprocess.run(["systemctl", "daemon-reload"], capture_output=True, text=True, timeout=15)
+            subprocess.run(["systemctl", "enable", "sb-netboost-nic"], capture_output=True, text=True, timeout=15)
+
+    after_vals = {k: _read_sysctl(k) for k in summary_keys}
+    print("\n=== 内核与网卡网络加速前后对比 ===")
+    for k in summary_keys:
+        print(f"  {k}: {before_vals[k]} -> {after_vals[k]}")
+    if iface:
+        print(f"  网卡 ({iface}) qdisc: {qdisc_desc}")
+        if gro_status:
+            print(f"  网卡 ({iface}) UDP GRO: {', '.join(gro_status)}")
+    if skipped:
+        warn(f"当前内核跳过不支持的参数: {', '.join(skipped)}")
+
+    # Protocol-level optimizations (TFO + Hysteria2 bandwidth caps)
+    state = state_override if state_override is not None else bootstrap_state()
+    old_cfg_text = open(CONFIG_FILE, "r", encoding="utf-8").read() if os.path.exists(CONFIG_FILE) else None
+    cfg = read_json(CONFIG_FILE, {})
+    cfg_changed = _boost_inbound_list(cfg.get("inbounds", []))
+
+    st_changed = False
+    for hp in state.get("home_proxies", {}).values():
+        if _boost_inbound_list(hp.get("dedicated_inbounds", [])):
+            st_changed = True
+    if _boost_inbound_list(state.get("direct_group", {}).get("dedicated_inbounds", [])):
+        st_changed = True
+
+    if cfg_changed:
+        atomic_write_json(CONFIG_FILE, cfg, mode=0o600)
+
+    if state_override is None and (cfg_changed or st_changed):
+        if restart_singbox:
+            if not apply_state(state):
+                if cfg_changed and old_cfg_text is not None:
+                    atomic_write_text(CONFIG_FILE, old_cfg_text, mode=0o600)
+                error("协议层加速应用失败，已回滚 config.json")
+                return False
+        else:
+            if st_changed:
+                atomic_write_json(STATE_FILE, state, mode=0o600)
+    elif cfg_changed and restart_singbox:
+        chk = subprocess.run([SINGBOX_BIN, "check", "-c", CONFIG_FILE, "-c", RELAY_FILE], capture_output=True, text=True, timeout=15)
+        if chk.returncode != 0:
+            if old_cfg_text is not None:
+                atomic_write_text(CONFIG_FILE, old_cfg_text, mode=0o600)
+            error(f"config.json 校验失败已回滚: {chk.stderr or chk.stdout}")
+            return False
+        subprocess.run(["systemctl", "restart", "sing-box"], capture_output=True, text=True, timeout=20)
+        time.sleep(1.5)
+
+    success("网络加速配置已应用并持久化完成！")
+    return True
+
+
+def cmd_net_boost():
+    if not apply_network_boost(restart_singbox=True):
+        sys.exit(1)
+
+
+def cmd_home_set(hid, raw_uri):
+    state = bootstrap_state()
+    hps = state.get("home_proxies", {})
+    if hid not in hps:
+        error(f"未找到家宽 ID: {hid} (当前可用: {', '.join(hps.keys()) or '无'})")
+        sys.exit(1)
+    spec = parse_home_uri(raw_uri)
+    if not spec:
+        error(f"无效的出口地址 (仅支持 socks5:// / socks:// / ss://): {raw_uri}")
+        sys.exit(1)
+    info(f"正在检测新家宽/中转出口连通性 ({spec['outbound_type']} -> {spec['server']}:{spec['port']})...")
+    probe = probe_home_spec(spec)
+    if probe.get("ok"):
+        success(
+            f"连通正常！TCP延迟={probe['tcp_ms']:.1f}ms | 出口={probe['ip_info']} | "
+            f"Google地区={probe['google_country']} | UDP={'支持' if probe['udp_ok'] else '不支持'}"
+        )
+    else:
+        warn(f"连通性检测告警: {probe.get('error')}（将继续更新配置）")
+    new_state = copy.deepcopy(state)
+    target_hp = new_state["home_proxies"][hid]
+    target_hp["outbound_type"] = spec["outbound_type"]
+    target_hp["server"] = spec["server"]
+    target_hp["port"] = int(spec["port"])
+    target_hp["method"] = spec.get("method", "")
+    target_hp["username"] = spec.get("username", "")
+    target_hp["password"] = spec.get("password", "")
+    if not apply_state(new_state):
+        error("更新家宽出口配置失败")
+        sys.exit(1)
+    success(f"已将 [{target_hp['name']}] ({hid}) 出口更换为 {spec['server']}:{spec['port']}")
+    urls = export_all(new_state)
     print_export_urls(urls)
 
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: sb_ext.py <bootstrap|quick-setup|warp-menu|warp-fix|home-add|home-manage|export-clash|export|view-extra|status|serve-http>")
+        print("Usage: sb_ext.py <bootstrap|quick-setup|net-boost|quota|warp-menu|warp-fix|home-add|home-manage|home-set|export-clash|export|view-extra|status|serve-http>")
         sys.exit(1)
     cmd = sys.argv[1]
     if cmd == "bootstrap":
@@ -2426,8 +4503,21 @@ def main():
         p.add_argument("--warp", choices=["google", "all", "off"], default="google")
         p.add_argument("--home", default="")
         p.add_argument("--home-name", default="家宽出口")
+        p.add_argument("--with-direct", action="store_true")
+        p.add_argument("--direct-name", default="原生直连")
+        p.add_argument("--no-boost", action="store_true")
         p.add_argument("--http-port", type=int, default=None)
+        p.add_argument("--quota-gb", type=float, default=0.0)
+        p.add_argument("--quota-mode", choices=list(QUOTA_MODES), default="both")
+        p.add_argument("--quota-unit", choices=list(QUOTA_UNITS), default="gib")
+        p.add_argument("--quota-reset-day", type=int, default=0)
+        p.add_argument("--quota-expire", default="")
+        p.add_argument("--quota-enforce", action="store_true")
         cmd_quick_setup(p.parse_args(sys.argv[2:]))
+    elif cmd == "net-boost":
+        cmd_net_boost()
+    elif cmd == "quota":
+        cmd_quota(sys.argv[2:])
     elif cmd == "serve-http":
         p = argparse.ArgumentParser(prog="sb_ext.py serve-http")
         p.add_argument("--root", default=BUILTIN_WEB_ROOT)
@@ -2442,6 +4532,11 @@ def main():
         cmd_home_add()
     elif cmd == "home-manage":
         cmd_home_manage()
+    elif cmd == "home-set":
+        if len(sys.argv) < 4:
+            error("Usage: sb_ext.py home-set <home-id> <socks5://...|ss://...>")
+            sys.exit(1)
+        cmd_home_set(sys.argv[2], sys.argv[3])
     elif cmd == "export-clash":
         cmd_export_clash(interactive=True)
     elif cmd == "export":
